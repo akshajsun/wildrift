@@ -1,0 +1,3416 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>WildRift — Speed is Life</title>
+    <style>
+        /* ── CSS STYLES ── */
+        /* System font stack — no external dependencies */
+
+        html,
+        body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background-color: #000;
+            font-family: 'Segoe UI', 'Helvetica Neue', Arial, sans-serif;
+            touch-action: none;
+            /* Prevent browser scrolling on touch */
+        }
+
+        #gameCanvas {
+            display: block;
+            width: 100%;
+            height: 100%;
+        }
+    </style>
+</head>
+
+<body>
+    <canvas id="gameCanvas"></canvas>
+
+    <script>
+        // ═══════════════════════════════════════════
+        // WILDRIFT — COMPLETE GAME CODE
+        // ═══════════════════════════════════════════
+
+        // ── CONSTANTS ──
+        const GameState = {
+            MENU: 'menu',
+            PLAYING: 'playing',
+            PAUSED: 'paused',
+            DEAD: 'dead',
+            TRANSITION: 'transition'
+        };
+
+        const MenuScreen = {
+            MAIN: 'main',
+            SETTINGS: 'settings',
+            ADMIN: 'admin',
+            CREDITS: 'credits',
+            HOW_TO_PLAY: 'howToPlay'
+        };
+
+        const Keys = {
+            SPACE: 32,      // Jump
+            A: 65,          // Wall-run left
+            D: 68,          // Wall-run right
+            LEFT: 37,       // Wall-run left (arrow)
+            RIGHT: 39,      // Wall-run right (arrow)
+            S: 83,          // Slide
+            DOWN: 40,       // Slide (arrow)
+            E: 69,          // Vine swing
+            UP: 38,         // Jump (alternative)
+            W: 87,          // Jump (alternative)
+            ESCAPE: 27,     // Pause
+            P: 80,          // Pause
+            ENTER: 13,      // Start / Restart
+            M: 77           // Menu
+        };
+
+        const PlayerState = {
+            SPRINTING: 'sprinting',
+            JUMPING: 'jumping',
+            WALL_RUNNING_LEFT: 'wallRunLeft',
+            WALL_RUNNING_RIGHT: 'wallRunRight',
+            SLIDING: 'sliding',
+            VINE_SWINGING: 'vineSwinging',
+            FALLING: 'falling',
+            DEAD: 'dead'
+        };
+
+        const SegmentType = {
+            FLAT_RUN: 'flatRun',
+            GAP_JUMP: 'gapJump',
+            WALL_RUN_LEFT: 'wallRunLeft',
+            WALL_RUN_RIGHT: 'wallRunRight',
+            SLIDE_ARCHWAY: 'slideArchway',
+            VINE_CHASM: 'vineChasm',
+            COLLAPSING_BRIDGE: 'collapsingBridge',
+            PENDULUM_PASS: 'pendulumPass',
+            RIFT_PORTAL: 'riftPortal'
+        };
+
+        // ── UTILITY FUNCTIONS ──
+        function lerp(start, end, amt) {
+            return (1 - amt) * start + amt * end;
+        }
+
+        function hexToRgb(hex) {
+            let r = parseInt(hex.slice(1, 3), 16);
+            let g = parseInt(hex.slice(3, 5), 16);
+            let b = parseInt(hex.slice(5, 7), 16);
+            return { r, g, b };
+        }
+
+        function lerpColor(c1, c2, t) {
+            const rgb1 = hexToRgb(c1);
+            const rgb2 = hexToRgb(c2);
+            const r = Math.round(lerp(rgb1.r, rgb2.r, t));
+            const g = Math.round(lerp(rgb1.g, rgb2.g, t));
+            const b = Math.round(lerp(rgb1.b, rgb2.b, t));
+            return `rgb(${r}, ${g}, ${b})`;
+        }
+
+        function checkCollision(a, b) {
+            return a.x < b.x + b.width &&
+                a.x + a.width > b.x &&
+                a.y < b.y + b.height &&
+                a.y + a.height > b.y;
+        }
+
+        // ── INPUT SYSTEM ──
+        class InputBuffer {
+            constructor() {
+                this.buffer = {};
+                this.bufferDuration = 0.15; // seconds
+                this.activeKeys = new Set();
+
+                window.addEventListener('keydown', (e) => this.handleKeyDown(e));
+                window.addEventListener('keyup', (e) => this.handleKeyUp(e));
+
+                // Prevent default scrolling for game keys
+                window.addEventListener('keydown', (e) => {
+                    if ([32, 37, 38, 39, 40].includes(e.keyCode)) {
+                        e.preventDefault();
+                    }
+                }, { passive: false });
+
+                // Touch handling
+                window.addEventListener('touchstart', (e) => this.handleTouchStart(e), { passive: false });
+                window.addEventListener('touchmove', (e) => this.handleTouchMove(e), { passive: false });
+                window.addEventListener('touchend', (e) => this.handleTouchEnd(e));
+
+                this.touchStartX = 0;
+                this.touchStartY = 0;
+            }
+
+            handleKeyDown(e) {
+                this.activeKeys.add(e.keyCode);
+
+                // Map specific keys to buffered actions
+                if (e.keyCode === Keys.SPACE || e.keyCode === Keys.W || e.keyCode === Keys.UP) {
+                    this.bufferInput('jump');
+                } else if (e.keyCode === Keys.S || e.keyCode === Keys.DOWN) {
+                    this.bufferInput('slide');
+                } else if (e.keyCode === Keys.A || e.keyCode === Keys.LEFT) {
+                    this.bufferInput('left');
+                } else if (e.keyCode === Keys.D || e.keyCode === Keys.RIGHT) {
+                    this.bufferInput('right');
+                } else if (e.keyCode === Keys.E) {
+                    this.bufferInput('interact');
+                } else if (e.keyCode === Keys.ENTER) {
+                    this.bufferInput('start');
+                } else if (e.keyCode === Keys.ESCAPE || e.keyCode === Keys.P) {
+                    this.bufferInput('pause');
+                }
+            }
+
+            handleKeyUp(e) {
+                this.activeKeys.delete(e.keyCode);
+            }
+
+            handleTouchStart(e) {
+                e.preventDefault();
+                this.touchStartX = e.changedTouches[0].screenX;
+                this.touchStartY = e.changedTouches[0].screenY;
+
+                // If it's just a tap (handled mostly in touchend if it doesn't move much),
+                // but we also have zone-based tapping
+                if (this.touchStartY < window.innerHeight / 2) {
+                    this.bufferInput('jump'); // Tap top half jumps
+                }
+            }
+
+            handleTouchMove(e) { e.preventDefault(); }
+
+            handleTouchEnd(e) {
+                const touchEndX = e.changedTouches[0].screenX;
+                const touchEndY = e.changedTouches[0].screenY;
+
+                const dx = touchEndX - this.touchStartX;
+                const dy = touchEndY - this.touchStartY;
+
+                if (Math.abs(dx) > Math.abs(dy)) {
+                    // Horizontal swipe
+                    if (Math.abs(dx) > 30) {
+                        if (dx > 0) this.bufferInput('right');
+                        else this.bufferInput('left');
+                    }
+                } else {
+                    // Vertical swipe
+                    if (Math.abs(dy) > 30) {
+                        if (dy > 0) this.bufferInput('slide'); // Swipe down
+                        else this.bufferInput('jump'); // Swipe up
+                    } else if (Math.abs(dx) < 10 && Math.abs(dy) < 10 && this.touchStartY > window.innerHeight / 2) {
+                        // Small tap in bottom half
+                        this.bufferInput('start'); // Generic interact/start for menus
+                    }
+                }
+            }
+
+            isPressed(keyCode) {
+                return this.activeKeys.has(keyCode);
+            }
+
+            bufferInput(action) {
+                this.buffer[action] = this.bufferDuration;
+            }
+
+            consume(action) {
+                if (this.buffer[action] && this.buffer[action] > 0) {
+                    this.buffer[action] = 0;
+                    return true;
+                }
+                return false;
+            }
+
+            update(dt) {
+                for (let action in this.buffer) {
+                    this.buffer[action] = Math.max(0, this.buffer[action] - dt);
+                }
+            }
+
+            clear() {
+                this.buffer = {};
+            }
+        }
+
+        // ── CAMERA SYSTEM ──
+        class Camera {
+            constructor() {
+                this.x = 0;
+                this.y = 0;
+                this.zoom = 1.0;
+                this.shakeAmount = 0;
+                this.tilt = 0;
+            }
+
+            update(dt, momentum) {
+                // Decay shake
+                if (this.shakeAmount > 0) {
+                    this.shakeAmount = Math.max(0, this.shakeAmount - dt * 20);
+                }
+
+                // Zoom out slightly at high speeds
+                const targetZoom = 1.0 - (momentum * 0.15); // scales down to 0.85 zoom
+                this.zoom += (targetZoom - this.zoom) * dt * 2.0;
+            }
+
+            addShake(amount) {
+                this.shakeAmount = Math.min(20, this.shakeAmount + amount);
+            }
+
+            apply(ctx, canvasWidth, canvasHeight) {
+                ctx.save();
+                // Center origin for zoom/shake
+                ctx.translate(canvasWidth / 2, canvasHeight / 2);
+
+                // Apply Zoom
+                ctx.scale(this.zoom, this.zoom);
+
+                // Apply Shake
+                if (this.shakeAmount > 0) {
+                    const sx = (Math.random() - 0.5) * this.shakeAmount;
+                    const sy = (Math.random() - 0.5) * this.shakeAmount;
+                    ctx.translate(sx, sy);
+                }
+
+                // Apply Tilt (optional/subtle)
+                ctx.rotate(this.tilt);
+
+                // Revert to top-left origin
+                ctx.translate(-canvasWidth / 2, -canvasHeight / 2);
+            }
+
+            remove(ctx) {
+                ctx.restore();
+            }
+        }
+
+        // ── PARTICLE SYSTEM ──
+        class Particle {
+            constructor(x, y, vx, vy, life, color, size) {
+                this.x = x;
+                this.y = y;
+                this.vx = vx;
+                this.vy = vy;
+                this.life = life;
+                this.maxLife = life;
+                this.color = color;
+                this.size = size;
+            }
+
+            update(dt) {
+                this.x += this.vx * dt;
+                this.y += this.vy * dt;
+                this.life -= dt;
+                // Add tiny gravity
+                this.vy += 800 * dt;
+            }
+
+            render(ctx) {
+                const alpha = Math.max(0, this.life / this.maxLife);
+                ctx.globalAlpha = alpha;
+                ctx.fillStyle = this.color;
+                ctx.fillRect(this.x - this.size / 2, this.y - this.size / 2, this.size, this.size);
+                ctx.globalAlpha = 1.0;
+            }
+        }
+
+        class ParticleSystem {
+            constructor() {
+                this.particles = [];
+            }
+
+            emit(x, y, count, options) {
+                for (let i = 0; i < count; i++) {
+                    const angle = options.angle !== undefined ? options.angle : (Math.random() * Math.PI * 2);
+                    const spread = options.spread !== undefined ? options.spread : Math.PI;
+
+                    const finalAngle = angle + (Math.random() - 0.5) * spread;
+                    const speed = options.minSpeed + Math.random() * (options.maxSpeed - options.minSpeed);
+
+                    const vx = Math.cos(finalAngle) * speed + (options.baseVx || 0);
+                    const vy = Math.sin(finalAngle) * speed + (options.baseVy || 0);
+
+                    const life = options.minLife + Math.random() * (options.maxLife - options.minLife);
+                    const size = options.minSize + Math.random() * (options.maxSize - options.minSize);
+
+                    this.particles.push(new Particle(x, y, vx, vy, life, options.color || '#fff', size));
+                }
+            }
+
+            update(dt) {
+                for (let i = this.particles.length - 1; i >= 0; i--) {
+                    const p = this.particles[i];
+                    p.update(dt);
+                    if (p.life <= 0) {
+                        this.particles.splice(i, 1);
+                    }
+                }
+            }
+
+            updateScrolling(dt, speed) {
+                for (const p of this.particles) {
+                    p.x -= speed * dt;
+                }
+            }
+
+            render(ctx) {
+                for (const p of this.particles) {
+                    p.render(ctx);
+                }
+            }
+
+            clear() {
+                this.particles = [];
+            }
+        }
+
+        // ── AUDIO SYSTEM (Web Audio API) ──
+        class AudioSystem {
+            constructor() {
+                this.ctx = new (window.AudioContext || window.webkitAudioContext)();
+                this.masterGain = this.ctx.createGain();
+                this.masterGain.gain.value = 0.3; // Global volume
+                this.masterGain.connect(this.ctx.destination);
+
+                this.musicOsc = null;
+                this.isPlayingMusic = false;
+            }
+
+            init() {
+                if (this.ctx.state === 'suspended') {
+                    this.ctx.resume();
+                }
+            }
+
+            playJump() {
+                this.playSound(300, 0.1, 'sine', 600, 0.0);
+            }
+
+            playLand() {
+                this.playSound(100, 0.2, 'square', 50, 0.1);
+            }
+
+            playCoin() {
+                this.playSound(800, 0.1, 'sine', 1200, 0.1);
+            }
+
+            playDeath() {
+                this.playSound(150, 0.5, 'sawtooth', 50, 0.5);
+                this.playNoise(0.3, 0.4);
+            }
+
+            playSlide() {
+                this.playNoise(0.5, 0.15);
+            }
+
+            playWallRun() {
+                this.playNoise(0.1, 0.1);
+            }
+
+            playNoise(duration, volume) {
+                if (this.ctx.state === 'suspended') return;
+                const bufferSize = Math.floor(this.ctx.sampleRate * duration);
+                const buffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
+                const data = buffer.getChannelData(0);
+                for (let i = 0; i < bufferSize; i++) {
+                    data[i] = (Math.random() * 2 - 1) * 0.5;
+                }
+                const source = this.ctx.createBufferSource();
+                source.buffer = buffer;
+                const gain = this.ctx.createGain();
+                gain.gain.setValueAtTime(volume, this.ctx.currentTime);
+                gain.gain.exponentialRampToValueAtTime(0.001, this.ctx.currentTime + duration);
+                source.connect(gain);
+                gain.connect(this.masterGain);
+                source.start();
+            }
+
+            playSound(freq, duration, type = 'sine', slideTo = null, slideTime = 0) {
+                if (this.ctx.state === 'suspended') return;
+
+                const osc = this.ctx.createOscillator();
+                const gain = this.ctx.createGain();
+
+                osc.type = type;
+                osc.frequency.setValueAtTime(freq, this.ctx.currentTime);
+                if (slideTo) {
+                    osc.frequency.exponentialRampToValueAtTime(slideTo, this.ctx.currentTime + (slideTime || duration));
+                }
+
+                gain.gain.setValueAtTime(1, this.ctx.currentTime);
+                gain.gain.exponentialRampToValueAtTime(0.01, this.ctx.currentTime + duration);
+
+                osc.connect(gain);
+                gain.connect(this.masterGain);
+
+                osc.start();
+                osc.stop(this.ctx.currentTime + duration);
+            }
+
+            // Layered procedural music
+            startMusic() {
+                if (this.ctx.state === 'suspended') return;
+                if (this.isPlayingMusic) return;
+
+                // Layer 0: Kick-style bass pulse (always on)
+                this.musicOsc = this.ctx.createOscillator();
+                this.musicGain = this.ctx.createGain();
+                this.musicOsc.type = 'sine';
+                this.musicOsc.frequency.value = 55;
+                this.musicGain.gain.value = 0.12;
+                this.musicOsc.connect(this.musicGain);
+                this.musicGain.connect(this.masterGain);
+                this.musicOsc.start();
+
+                // Layer 1: Mid-range pulse (momentum > 0.4)
+                this.musicOsc2 = this.ctx.createOscillator();
+                this.musicGain2 = this.ctx.createGain();
+                this.musicOsc2.type = 'triangle';
+                this.musicOsc2.frequency.value = 110;
+                this.musicGain2.gain.value = 0;
+                this.musicOsc2.connect(this.musicGain2);
+                this.musicGain2.connect(this.masterGain);
+                this.musicOsc2.start();
+
+                // Layer 2: Arpeggio layer (momentum > 0.7)
+                this.musicOsc3 = this.ctx.createOscillator();
+                this.musicGain3 = this.ctx.createGain();
+                this.musicOsc3.type = 'square';
+                this.musicOsc3.frequency.value = 220;
+                this.musicGain3.gain.value = 0;
+                this.musicOsc3.connect(this.musicGain3);
+                this.musicGain3.connect(this.masterGain);
+                this.musicOsc3.start();
+
+                this.isPlayingMusic = true;
+            }
+
+            setMusicIntensity(momentum) {
+                if (!this.isPlayingMusic || !this.musicOsc) return;
+                const t = this.ctx.currentTime;
+
+                // Base layer always plays, pitch rises with momentum
+                this.musicOsc.frequency.setTargetAtTime(55 + momentum * 25, t, 0.5);
+                this.musicGain.gain.setTargetAtTime(0.1 + momentum * 0.08, t, 0.5);
+
+                // Layer 1: fades in at momentum > 0.4
+                const l1 = momentum > 0.4 ? (momentum - 0.4) / 0.3 * 0.08 : 0;
+                this.musicGain2.gain.setTargetAtTime(Math.min(0.08, l1), t, 0.3);
+                this.musicOsc2.frequency.setTargetAtTime(110 + momentum * 30, t, 0.5);
+
+                // Layer 2: fades in at momentum > 0.7
+                const l2 = momentum > 0.7 ? (momentum - 0.7) / 0.3 * 0.05 : 0;
+                this.musicGain3.gain.setTargetAtTime(Math.min(0.05, l2), t, 0.3);
+                // Arpeggio-like frequency changes
+                const notes = [220, 277, 330, 440];
+                const noteIdx = Math.floor((Date.now() / 250) % notes.length);
+                this.musicOsc3.frequency.setTargetAtTime(notes[noteIdx], t, 0.05);
+            }
+
+            stopMusic() {
+                try {
+                    if (this.musicOsc) { this.musicOsc.stop(); this.musicOsc = null; }
+                    if (this.musicOsc2) { this.musicOsc2.stop(); this.musicOsc2 = null; }
+                    if (this.musicOsc3) { this.musicOsc3.stop(); this.musicOsc3 = null; }
+                } catch (e) { }
+                this.isPlayingMusic = false;
+            }
+        }
+
+        // ── MOMENTUM SYSTEM ──
+        class MomentumSystem {
+            constructor() {
+                this.momentum = 0.3;        // Start at 30%
+                this.maxMomentum = 1.0;
+                this.minMomentum = 0.0;
+                this.decayRate = 0.02;       // Per second
+
+                this.boostAmounts = {
+                    jump: 0.05,
+                    wallRun: 0.08,
+                    wallKickJump: 0.12,
+                    vineSwing: 0.15,
+                    slideJump: 0.07,
+                    perfectLanding: 0.03
+                };
+
+                this.chainCount = 0;
+                this.chainTimer = 0;
+                this.chainTimeout = 2.0;
+                this.multiplier = 1;
+            }
+
+            update(dt) {
+                // Decay chain timer
+                if (this.chainTimer > 0) {
+                    this.chainTimer -= dt;
+                    if (this.chainTimer <= 0) {
+                        this.breakChain();
+                    }
+                } else {
+                    // Decay momentum when no action
+                    this.momentum = Math.max(this.minMomentum, this.momentum - this.decayRate * dt);
+                    // Slowly drop multiplier if chain breaks
+                    if (this.multiplier > 1) {
+                        this.multiplier = Math.max(1, this.multiplier - dt * 2);
+                    }
+                }
+            }
+
+            boost(type) {
+                const amount = this.boostAmounts[type] || 0.05;
+                this.momentum = Math.min(this.maxMomentum, this.momentum + amount);
+                this.chainTimer = this.chainTimeout;
+                this.chainCount++;
+                this.updateMultiplier();
+            }
+
+            breakChain() {
+                this.chainCount = 0;
+                this.multiplier = 1;
+            }
+
+            updateMultiplier() {
+                if (this.chainCount >= 13) this.multiplier = 5;
+                else if (this.chainCount >= 8) this.multiplier = 3;
+                else if (this.chainCount >= 4) this.multiplier = 2;
+                else if (this.chainCount >= 1) this.multiplier = 1.5;
+                else this.multiplier = 1;
+            }
+        }
+
+        // ── PLAYER CHARACTER ──
+        class Player {
+            constructor(game) {
+                this.game = game;
+                // Positioned at 30% screen width
+                this.baseX = window.innerWidth * 0.3;
+                this.x = this.baseX;
+                this.y = window.innerHeight * 0.7; // ground level temp
+
+                this.width = 40;
+                this.height = 70;
+
+                this.state = PlayerState.SPRINTING;
+
+                // Physics
+                this.velocityX = 0;
+                this.velocityY = 0;
+                this.gravity = 1800;
+                this.jumpForce = -700;
+                this.terminalVelocity = 1200;
+                this.isGrounded = true;
+
+                // Animation
+                this.animTimer = 0;
+                this.colorBody = '#d2b48c'; // tan/leather
+                this.colorHood = '#3e2723'; // dark brown
+                this.colorCape = '#8d6e63'; // lighter brown/reddish
+                this.colorBoots = '#212121'; // dark boots
+                this.colorBelt = '#ffd700'; // gold accent
+
+                // Coyote time
+                this.coyoteTimer = 0;
+                this.coyoteTime = 0.1; // seconds
+
+                // Squash & stretch
+                this.scaleX = 1.0;
+                this.scaleY = 1.0;
+                this.targetScaleX = 1.0;
+                this.targetScaleY = 1.0;
+
+                // Trail for max speed
+                this.trail = [];
+            }
+
+            update(dt, input, momentum) {
+                this.animTimer += dt;
+
+                // Update Physics
+                let effectiveGravity = this.gravity;
+
+                // Hang-time logic
+                if (this.velocityY < 0 && this.velocityY > -200) {
+                    effectiveGravity = this.gravity * 0.6;
+                } else if (this.velocityY > 0) {
+                    effectiveGravity = this.gravity * 1.3;
+                }
+
+                this.velocityY += effectiveGravity * dt;
+                this.velocityY = Math.min(this.velocityY, this.terminalVelocity);
+                this.y += this.velocityY * dt;
+
+                // Lerp squash/stretch back to normal
+                this.scaleX += (this.targetScaleX - this.scaleX) * 0.15;
+                this.scaleY += (this.targetScaleY - this.scaleY) * 0.15;
+                if (Math.abs(this.scaleX - this.targetScaleX) < 0.01) { this.scaleX = this.targetScaleX; this.targetScaleX = 1.0; }
+                if (Math.abs(this.scaleY - this.targetScaleY) < 0.01) { this.scaleY = this.targetScaleY; this.targetScaleY = 1.0; }
+
+                // Update coyote timer
+                if (this.coyoteTimer > 0) this.coyoteTimer -= dt;
+
+                // Update trail
+                if (momentum.momentum > 0.8) {
+                    this.trail.push({ x: this.x, y: this.y, alpha: 0.4 });
+                    if (this.trail.length > 5) this.trail.shift();
+                } else {
+                    this.trail = [];
+                }
+
+                // State handling
+                switch (this.state) {
+                    case PlayerState.SPRINTING:
+                        if ((input.consume('jump')) && (this.isGrounded || this.coyoteTimer > 0)) {
+                            this.jump(momentum);
+                        } else if (input.consume('slide') && this.isGrounded) {
+                            this.slide(momentum);
+                        } else if (!this.isGrounded && this.coyoteTimer <= 0) {
+                            this.state = PlayerState.FALLING;
+                        }
+
+                        // Check side wall
+                        if (input.consume('left') && this.canWallRun(-1)) {
+                            this.wallRun(-1, momentum);
+                        } else if (input.consume('right') && this.canWallRun(1)) {
+                            this.wallRun(1, momentum);
+                        }
+                        break;
+                    case PlayerState.JUMPING:
+                        if (this.velocityY > 0) {
+                            this.state = PlayerState.FALLING;
+                        }
+                        if (input.consume('interact')) {
+                            const vine = this.getNearbyVine();
+                            if (vine) this.vineSwing(vine, momentum);
+                        }
+                        if (input.consume('left') && this.canWallRun(-1)) {
+                            this.wallRun(-1, momentum);
+                        } else if (input.consume('right') && this.canWallRun(1)) {
+                            this.wallRun(1, momentum);
+                        }
+                        break;
+                    case PlayerState.FALLING:
+                        if (input.consume('interact')) {
+                            const vine = this.getNearbyVine();
+                            if (vine) this.vineSwing(vine, momentum);
+                        }
+                        if (input.consume('left') && this.canWallRun(-1)) {
+                            this.wallRun(-1, momentum);
+                        } else if (input.consume('right') && this.canWallRun(1)) {
+                            this.wallRun(1, momentum);
+                        }
+                        break;
+                    case PlayerState.SLIDING:
+                        this.slideTimer -= dt;
+                        if (this.slideTimer <= 0) {
+                            this.state = PlayerState.SPRINTING;
+                            this.height = 70; // restore height
+                            this.y -= 40; // shift up
+                        } else if (input.consume('jump')) {
+                            this.jump(momentum);
+                            momentum.boost('slideJump');
+                        }
+                        break;
+                    case PlayerState.WALL_RUNNING_LEFT:
+                    case PlayerState.WALL_RUNNING_RIGHT:
+                        // Gravity is much weaker on walls
+                        this.velocityY = 100; // Constant slow slide down
+
+                        // End of wall or jump off
+                        if (!this.canWallRun(this.wallDir)) {
+                            this.state = PlayerState.FALLING;
+                        } else if (input.consume('jump')) {
+                            this.jump(momentum);
+                            momentum.boost('wallKickJump');
+                        }
+                        break;
+                    case PlayerState.VINE_SWINGING:
+                        this.vineTimer += dt;
+                        // Swing on vine for up to 1.5 seconds
+                        if (input.consume('jump') || this.vineTimer > 1.5) {
+                            this.state = PlayerState.JUMPING;
+                            this.velocityY = this.jumpForce * 1.3;
+                            this.isGrounded = false;
+                            momentum.boost('vineSwing');
+                        }
+                        break;
+                }
+            }
+
+            jump(momentum) {
+                this.game.audio.playJump();
+                // Squash/stretch: stretch on launch
+                this.scaleX = 0.8;
+                this.scaleY = 1.3;
+                this.targetScaleX = 1.0;
+                this.targetScaleY = 1.0;
+
+                this.game.particles.emit(this.x + this.width / 2, this.y + this.height, 10, {
+                    angle: Math.PI / 2, spread: Math.PI / 4,
+                    minSpeed: 100, maxSpeed: 300,
+                    minLife: 0.2, maxLife: 0.4,
+                    minSize: 3, maxSize: 6,
+                    color: '#ddd'
+                });
+
+                if (this.state === PlayerState.WALL_RUNNING_LEFT || this.state === PlayerState.WALL_RUNNING_RIGHT) {
+                    this.state = PlayerState.JUMPING;
+                    this.isGrounded = false;
+                    const jumpMult = 1.2 + (momentum.momentum * 0.2);
+                    this.velocityY = this.jumpForce * jumpMult; // Higher boost
+                } else {
+                    this.state = PlayerState.JUMPING;
+                    this.isGrounded = false;
+                    const jumpMult = 1.0 + (momentum.momentum * 0.2);
+                    this.velocityY = this.jumpForce * jumpMult;
+                    momentum.boost('jump');
+                }
+            }
+
+            getNearbyVine() {
+                const checkX = this.x + this.width / 2;
+                for (const seg of this.game.worldGen.segments) {
+                    for (const obs of seg.obstacles) {
+                        if (obs.type === 'vine') {
+                            const vineX = seg.x + obs.relX;
+                            // Tolerance for grabbing
+                            if (Math.abs(checkX - vineX) < 100) {
+                                return obs;
+                            }
+                        }
+                    }
+                }
+                return null;
+            }
+
+            vineSwing(vine, momentum) {
+                this.state = PlayerState.VINE_SWINGING;
+                this.activeVine = vine;
+                this.vineTimer = 0;
+                this.velocityY = 0;
+            }
+
+            canWallRun(dir) {
+                // Determine if we are on a wall segment
+                const checkX = this.x + this.width / 2;
+
+                for (const seg of this.game.worldGen.segments) {
+                    if (checkX >= seg.x && checkX <= seg.x + seg.width) {
+                        if (dir === -1 && seg.hasWallLeft) return true;
+                        if (dir === 1 && seg.hasWallRight) return true;
+                        return false;
+                    }
+                }
+                return false;
+            }
+
+            wallRun(dir, momentum) {
+                this.state = dir === -1 ? PlayerState.WALL_RUNNING_LEFT : PlayerState.WALL_RUNNING_RIGHT;
+                this.wallDir = dir;
+                this.velocityY = 0; // stop falling initially
+                momentum.boost('wallRun');
+                this.game.audio.playWallRun();
+            }
+
+            slide(momentum) {
+                this.state = PlayerState.SLIDING;
+                this.slideTimer = 1.0; // 1 second slide
+                this.height = 30;
+                this.y += 40; // shift down
+                this.game.audio.playSlide();
+            }
+
+            render(ctx, momentumVal) {
+                // Draw trail first (behind character)
+                if (this.trail.length > 0) {
+                    for (let i = 0; i < this.trail.length; i++) {
+                        const t = this.trail[i];
+                        ctx.save();
+                        ctx.globalAlpha = (i / this.trail.length) * 0.15;
+                        ctx.translate(t.x + this.width / 2, t.y + this.height / 2);
+                        ctx.fillStyle = '#ffd700';
+                        ctx.beginPath();
+                        ctx.ellipse(0, 0, this.width * 0.6, this.height * 0.4, 0, 0, Math.PI * 2);
+                        ctx.fill();
+                        ctx.restore();
+                    }
+                }
+
+                ctx.save();
+                ctx.translate(this.x + this.width / 2, this.y + this.height);
+                ctx.scale(this.scaleX, this.scaleY);
+                ctx.translate(-this.width / 2, -this.height);
+
+                // Scale animation speed by momentum
+                const animSpeed = 5 + momentumVal * 15;
+                const cycle = (this.animTimer * animSpeed) % (Math.PI * 2);
+
+                switch (this.state) {
+                    case PlayerState.SPRINTING:
+                        this.drawSprinting(ctx, cycle, momentumVal);
+                        break;
+                    case PlayerState.JUMPING:
+                    case PlayerState.FALLING:
+                        this.drawAirborne(ctx, momentumVal);
+                        break;
+                    case PlayerState.SLIDING:
+                        this.drawSliding(ctx, momentumVal);
+                        break;
+                    case PlayerState.WALL_RUNNING_LEFT:
+                        ctx.scale(-1, 1);
+                        ctx.translate(-this.width, 0);
+                        this.drawWallRunning(ctx, cycle, momentumVal);
+                        break;
+                    case PlayerState.WALL_RUNNING_RIGHT:
+                        this.drawWallRunning(ctx, cycle, momentumVal);
+                        break;
+                    case PlayerState.VINE_SWINGING:
+                        this.drawVineSwinging(ctx, momentumVal);
+                        break;
+                    default:
+                        this.drawSprinting(ctx, cycle, momentumVal);
+                        break;
+                }
+
+                ctx.restore();
+            }
+
+            drawSprinting(ctx, cycle, momentumVal) {
+                const legSwing = Math.sin(cycle) * 15;
+                const armSwing = Math.cos(cycle) * 15;
+                const bob = Math.abs(Math.sin(cycle * 2)) * 3;
+
+                ctx.translate(0, bob);
+
+                // Cape
+                ctx.fillStyle = this.colorCape;
+                ctx.beginPath();
+                ctx.moveTo(10, 15);
+                ctx.quadraticCurveTo(-20 - momentumVal * 20, 30 + Math.sin(cycle * 3) * 5, -30 - momentumVal * 30, 50 + Math.cos(cycle * 2) * 10);
+                ctx.lineTo(-10, 20);
+                ctx.fill();
+
+                // Back Arm
+                ctx.strokeStyle = this.colorHood;
+                ctx.lineWidth = 6;
+                ctx.lineCap = 'round';
+                ctx.beginPath();
+                ctx.moveTo(15 + armSwing, 25);
+                ctx.lineTo(25 + armSwing, 40);
+                ctx.stroke();
+
+                // Back Leg
+                ctx.strokeStyle = this.colorBoots;
+                ctx.beginPath();
+                ctx.moveTo(15, 50);
+                ctx.lineTo(15 - legSwing, 70);
+                ctx.stroke();
+
+                // Body/Torso (Trapezoid)
+                ctx.fillStyle = this.colorBody;
+                ctx.beginPath();
+                ctx.moveTo(5, 15);
+                ctx.lineTo(25, 15);
+                ctx.lineTo(20, 50);
+                ctx.lineTo(10, 50);
+                ctx.fill();
+
+                // Belt
+                ctx.fillStyle = this.colorBelt;
+                ctx.fillRect(8, 45, 14, 5);
+
+                // Front Leg
+                ctx.strokeStyle = this.colorBoots;
+                ctx.beginPath();
+                ctx.moveTo(15, 50);
+                ctx.lineTo(15 + legSwing, 70);
+                ctx.stroke();
+
+                // Front Arm
+                ctx.strokeStyle = this.colorHood;
+                ctx.beginPath();
+                ctx.moveTo(15 - armSwing, 25);
+                ctx.lineTo(25 - armSwing, 40 - Math.abs(armSwing) * 0.5); // Bent elbow
+                ctx.stroke();
+
+                // Head/Hood (Triangle over circle)
+                ctx.fillStyle = this.colorBody; // face
+                ctx.beginPath();
+                ctx.arc(15 + bob * 0.5, 10, 8, 0, Math.PI * 2);
+                ctx.fill();
+
+                ctx.fillStyle = this.colorHood;
+                ctx.beginPath();
+                ctx.moveTo(2, 5);
+                ctx.lineTo(26, 5);
+                ctx.lineTo(15, -5); // Top point of hood
+                ctx.fill();
+            }
+
+            drawAirborne(ctx, momentumVal) {
+                // Similar to sprint but legs tucked/extended, arms up
+
+                // Cape flaring up
+                ctx.fillStyle = this.colorCape;
+                ctx.beginPath();
+                ctx.moveTo(10, 15);
+                ctx.quadraticCurveTo(-15, 5, -25, -10);
+                ctx.lineTo(-5, 15);
+                ctx.fill();
+
+                // Body
+                ctx.fillStyle = this.colorBody;
+                ctx.fillRect(10, 15, 15, 30);
+
+                // Both arms up
+                ctx.strokeStyle = this.colorHood;
+                ctx.lineWidth = 6;
+                ctx.beginPath();
+                ctx.moveTo(17, 20);
+                ctx.lineTo(10, 0); // Arm up
+                ctx.moveTo(17, 20);
+                ctx.lineTo(25, 0); // Arm up
+                ctx.stroke();
+
+                // Legs tucked or reaching
+                ctx.strokeStyle = this.colorBoots;
+                const legReach = this.velocityY > 0 ? 15 : -10; // Reach down if falling, tuck if going up
+                ctx.beginPath();
+                ctx.moveTo(14, 45);
+                ctx.lineTo(10, 60 + legReach);
+                ctx.moveTo(18, 45);
+                ctx.lineTo(22, 60 + legReach);
+                ctx.stroke();
+
+                // Head
+                ctx.fillStyle = this.colorHood;
+                ctx.beginPath();
+                ctx.arc(17, 10, 9, 0, Math.PI * 2);
+                ctx.fill();
+            }
+
+            drawSliding(ctx, momentumVal) {
+                ctx.translate(0, 10); // Shift down visually
+
+                // Cape drags
+                ctx.fillStyle = this.colorCape;
+                ctx.beginPath();
+                ctx.moveTo(5, 10);
+                ctx.lineTo(-30, 15);
+                ctx.lineTo(-20, 5);
+                ctx.fill();
+
+                // Body tilted
+                ctx.save();
+                ctx.translate(15, 15);
+                ctx.rotate(Math.PI / 4); // 45 deg tilt
+                ctx.fillStyle = this.colorBody;
+                ctx.fillRect(-8, -10, 16, 30);
+                ctx.restore();
+
+                // Forward leg extended
+                ctx.strokeStyle = this.colorBoots;
+                ctx.lineWidth = 6;
+                ctx.beginPath();
+                ctx.moveTo(20, 25);
+                ctx.lineTo(40, 25);
+                ctx.stroke();
+
+                // Back leg tucked
+                ctx.beginPath();
+                ctx.moveTo(10, 25);
+                ctx.lineTo(-5, 25);
+                ctx.stroke();
+
+                // Hand touching ground
+                ctx.strokeStyle = this.colorHood;
+                ctx.beginPath();
+                ctx.moveTo(20, 15);
+                ctx.lineTo(25, 28);
+                ctx.stroke();
+
+                // Head
+                ctx.fillStyle = this.colorHood;
+                ctx.beginPath();
+                ctx.arc(28, 5, 8, 0, Math.PI * 2);
+                ctx.fill();
+            }
+
+            drawWallRunning(ctx, cycle, momentumVal) {
+                // Tilted against the wall running forward
+                ctx.save();
+                ctx.translate(15, 15);
+                ctx.rotate(-Math.PI / 6); // 30 deg backward lean against right wall
+
+                // Cape flowing down and back
+                ctx.fillStyle = this.colorCape;
+                ctx.beginPath();
+                ctx.moveTo(0, 15);
+                ctx.lineTo(-20 - momentumVal * 10, 30);
+                ctx.lineTo(-10 - momentumVal * 20, 10);
+                ctx.fill();
+
+                // Body
+                ctx.fillStyle = this.colorBody;
+                ctx.fillRect(-8, 5, 16, 30);
+
+                const legSwing = Math.sin(cycle) * 15;
+
+                // Legs bicycling against wall
+                ctx.strokeStyle = this.colorBoots;
+                ctx.lineWidth = 6;
+                ctx.beginPath();
+                ctx.moveTo(0, 35);
+                ctx.lineTo(10 - legSwing, 50); // reaching to hit wall
+                ctx.moveTo(0, 35);
+                ctx.lineTo(10 + legSwing, 50);
+                ctx.stroke();
+
+                // Trailing arm
+                ctx.strokeStyle = this.colorHood;
+                ctx.beginPath();
+                ctx.moveTo(0, 15);
+                ctx.lineTo(-15, 30);
+                ctx.stroke();
+
+                // Head
+                ctx.fillStyle = this.colorHood;
+                ctx.beginPath();
+                ctx.arc(0, 0, 8, 0, Math.PI * 2);
+                ctx.fill();
+
+                ctx.restore();
+            }
+
+            drawVineSwinging(ctx, momentumVal) {
+                const swing = Math.sin((this.vineTimer || 0) * 4) * 15;
+
+                // Vine rope above
+                ctx.strokeStyle = '#3b5e2b';
+                ctx.lineWidth = 6;
+                ctx.beginPath();
+                ctx.moveTo(15, 0);
+                ctx.lineTo(15, -80);
+                ctx.stroke();
+
+                // Cape billowing
+                ctx.fillStyle = this.colorCape;
+                ctx.beginPath();
+                ctx.moveTo(10, 20);
+                ctx.quadraticCurveTo(-10 + swing, 40, -15, 50);
+                ctx.lineTo(5, 25);
+                ctx.fill();
+
+                // Body
+                ctx.fillStyle = this.colorBody;
+                ctx.fillRect(8, 10, 14, 30);
+
+                // Arms reaching up
+                ctx.strokeStyle = this.colorHood;
+                ctx.lineWidth = 6;
+                ctx.lineCap = 'round';
+                ctx.beginPath();
+                ctx.moveTo(12, 15);
+                ctx.lineTo(10, -5);
+                ctx.moveTo(18, 15);
+                ctx.lineTo(20, -5);
+                ctx.stroke();
+
+                // Legs dangling with swing
+                ctx.strokeStyle = this.colorBoots;
+                ctx.beginPath();
+                ctx.moveTo(12, 40);
+                ctx.lineTo(8 + swing * 0.5, 60);
+                ctx.moveTo(18, 40);
+                ctx.lineTo(22 + swing * 0.5, 60);
+                ctx.stroke();
+
+                // Head
+                ctx.fillStyle = this.colorHood;
+                ctx.beginPath();
+                ctx.arc(15, 5, 8, 0, Math.PI * 2);
+                ctx.fill();
+            }
+        }
+
+        // ── PLATFORM & SEGMENT SYSTEM ──
+        class Segment {
+            constructor(type, x, length, gapWidth = 0, hasWallLeft = false, hasWallRight = false) {
+                this.type = type;
+                this.x = x;
+                this.length = length;
+                this.gapWidth = gapWidth;
+
+                // Platform dimensions
+                this.y = window.innerHeight * 0.7;
+                this.width = length;
+                this.height = (window.innerHeight * 1.5) - this.y; // Extend well below screen to prevent bg bleed
+
+                this.hasWallLeft = hasWallLeft;
+                this.hasWallRight = hasWallRight;
+
+                this.isCollapsing = (type === SegmentType.COLLAPSING_BRIDGE);
+                this.collapseTimer = 0.5; // 500ms before falling after touched
+                this.isFalling = false;
+                this.fallVelocity = 0;
+
+                this.passed = false; // Player passed it?
+                // Obstacles
+                this.obstacles = [];
+            }
+
+            addObstacle(obstacle) {
+                this.obstacles.push(obstacle);
+            }
+
+            update(dt, speed) {
+                this.x -= speed * dt;
+
+                if (this.isFalling) {
+                    this.fallVelocity += 1500 * dt; // gravity
+                    this.y += this.fallVelocity * dt;
+                }
+
+                for (const obs of this.obstacles) {
+                    obs.update(dt, speed);
+                }
+            }
+
+            render(ctx) {
+                if (this.gapWidth > 0 && this.gapWidth >= this.width) return; // Full gap, no platform
+
+                // Main Stone Block
+                ctx.fillStyle = '#4a4943'; // mossy dark gray stone
+                ctx.fillRect(this.x, this.y, this.width, this.height);
+
+                // Stone Highlight/Edge
+                ctx.fillStyle = '#5d5b54';
+                ctx.fillRect(this.x, this.y, this.width, 15);
+
+                // Brick lines (fake detail)
+                ctx.strokeStyle = '#3c3c35';
+                ctx.lineWidth = 2;
+                ctx.beginPath();
+                for (let i = 0; i < this.height; i += 40) {
+                    ctx.moveTo(this.x, this.y + i);
+                    ctx.lineTo(this.x + this.width, this.y + i);
+                }
+                for (let j = 0; j < this.width; j += 60) {
+                    // Stagger vertical lines
+                    for (let i = 0; i < this.height; i += 40) {
+                        const offsetX = (i % 80 === 0) ? 0 : 30;
+                        if (j + offsetX < this.width) {
+                            ctx.moveTo(this.x + j + offsetX, this.y + i);
+                            ctx.lineTo(this.x + j + offsetX, this.y + i + 40);
+                        }
+                    }
+                }
+                ctx.stroke();
+
+                // Hanging Moss Layer
+                ctx.fillStyle = '#2e4d22'; // Lush jungle green
+                ctx.beginPath();
+                ctx.moveTo(this.x, this.y);
+                ctx.lineTo(this.x + this.width, this.y);
+                // Draw jagged/wavy moss bottom edge
+                for (let i = this.width; i >= 0; i -= 20) {
+                    const drop = 10 + Math.abs(Math.sin((this.x + i) * 0.05)) * 25;
+                    ctx.lineTo(this.x + i, this.y + drop);
+                }
+                ctx.fill();
+
+                for (const obs of this.obstacles) {
+                    obs.render(ctx, this.x, this.y);
+                }
+            }
+        }
+
+        // ── OBSTACLE SYSTEM ──
+        class Obstacle {
+            constructor(type, relX) {
+                this.type = type;
+                this.relX = relX; // Relative X to segment start
+                this.passed = false;
+
+                // Hitbox dimensions based on type (will be populated by subclasses)
+                this.width = 0;
+                this.height = 0;
+                this.yOffset = 0;
+            }
+
+            update(dt, speed) { }
+            render(ctx, segX, segY) { }
+            checkCollision(player, segX, segY) { return false; }
+        }
+
+        class ArchwayObstacle extends Obstacle {
+            constructor(relX) {
+                super('archway', relX);
+                this.width = 40;
+                this.height = window.innerHeight * 0.7; // From top to just above slide height
+                this.yOffset = -this.height; // Built downwards from sky
+
+                // Clearance height: 40px (Slide is 30px high)
+                this.clearanceY = window.innerHeight * 0.7 - 40;
+                this.yOffset = -this.clearanceY; // Draw from top down to clearance
+            }
+
+            render(ctx, segX, segY) {
+                const drawX = segX + this.relX;
+                const h = this.clearanceY;
+
+                // Pillar
+                ctx.fillStyle = '#333';
+                ctx.fillRect(drawX, 0, this.width, h);
+
+                // Texture
+                ctx.fillStyle = '#111';
+                ctx.fillRect(drawX + 10, 0, 20, h);
+
+                // Top arch
+                ctx.fillStyle = '#444';
+                ctx.fillRect(drawX - 10, h - 20, this.width + 20, 20);
+
+                // Hanging vines
+                ctx.fillStyle = '#2d5a27';
+                ctx.beginPath();
+                ctx.moveTo(drawX, h);
+                ctx.lineTo(drawX + 10, h + 15);
+                ctx.lineTo(drawX + 20, h + 5);
+                ctx.lineTo(drawX + 30, h + 20);
+                ctx.lineTo(drawX + 40, h);
+                ctx.fill();
+            }
+
+            checkCollision(player, segX, segY) {
+                const drawX = segX + this.relX;
+                // Simple AABB against the archway 'pillar' that drops down to clearanceY
+
+                // Obstacle hitbox
+                const obsBox = {
+                    x: drawX,
+                    y: 0,
+                    width: this.width,
+                    height: this.clearanceY
+                };
+
+                return checkCollision(player, obsBox);
+            }
+        }
+
+        class VineObstacle extends Obstacle {
+            constructor(relX) {
+                super('vine', relX);
+                // The anchor point of the vine in world space:
+                this.anchorY = -200; // Above screen
+                this.length = window.innerHeight * 0.7 + 100; // Hangs down into play area
+
+                // Dynamic swing state
+                this.swingProgress = 0; // 0 to 1
+                this.currentAngle = 0;
+            }
+
+            update(dt, speed) {
+                // Auto swing visually
+                this.swingProgress += dt;
+                const swingArc = Math.PI / 4; // 45 deg swing
+                this.currentAngle = Math.sin(this.swingProgress * 2) * swingArc;
+            }
+
+            getSwingPosition(progress) {
+                // Progress is 0 to 1 based on player holding it. Eaten up by player update
+                // When player holds vine, they trace this arc based on their momentum entry
+
+                // For simplicity, just return the end of the visually swinging vine
+                // Note: full robust swing physics could be here. This is cosmetic/simple gameplay bridge.
+                return {
+                    x: 0, // Rel to player? Re-evaluate. Actually player X moves independently?
+                    // Let's just return Y. Player retains their X position locked or physics based.
+                    y: this.anchorY + this.length * Math.cos(this.currentAngle)
+                };
+            }
+
+            render(ctx, segX, segY) {
+                const anchorX = segX + this.relX;
+                const endX = anchorX + this.length * Math.sin(this.currentAngle);
+                const endY = this.anchorY + this.length * Math.cos(this.currentAngle);
+
+                ctx.strokeStyle = '#3b5e2b';
+                ctx.lineWidth = 8;
+                ctx.beginPath();
+                ctx.moveTo(anchorX, this.anchorY);
+                ctx.quadraticCurveTo(
+                    anchorX + (endX - anchorX) / 2 + 20 * Math.sin(this.swingProgress * 4),
+                    this.anchorY + (endY - this.anchorY) / 2,
+                    endX,
+                    endY
+                );
+                ctx.stroke();
+
+                // Leaves
+                ctx.fillStyle = '#4a7c4a';
+                ctx.beginPath();
+                ctx.arc(endX, endY - 20, 10, 0, Math.PI * 2);
+                ctx.fill();
+            }
+        }
+
+        class SwingingPendulum extends Obstacle {
+            constructor(relX) {
+                super('pendulum', relX);
+                this.anchorY = -100;
+                this.length = window.innerHeight * 0.6; // Swings into player path
+                this.bladeRadius = 30;
+
+                this.swingProgress = Math.random() * Math.PI * 2; // Random start phase
+                this.currentAngle = 0;
+            }
+
+            update(dt, speed) {
+                this.swingProgress += dt * 2.0; // Swing speed
+                const maxAngle = Math.PI / 3; // 60 deg swing each way
+                this.currentAngle = Math.sin(this.swingProgress) * maxAngle;
+            }
+
+            render(ctx, segX, segY) {
+                const anchorX = segX + this.relX;
+                const endX = anchorX + this.length * Math.sin(this.currentAngle);
+                const endY = this.anchorY + this.length * Math.cos(this.currentAngle);
+
+                // Chain
+                ctx.strokeStyle = '#555';
+                ctx.lineWidth = 4;
+                ctx.beginPath();
+                ctx.moveTo(anchorX, this.anchorY);
+                ctx.lineTo(endX, endY);
+                ctx.stroke();
+
+                // Blade
+                ctx.fillStyle = '#999';
+                ctx.beginPath();
+                ctx.arc(endX, endY, this.bladeRadius, 0, Math.PI * 2);
+                ctx.fill();
+
+                // Blood stains
+                ctx.fillStyle = '#800';
+                ctx.beginPath();
+                ctx.arc(endX, endY + 20, 10, 0, Math.PI);
+                ctx.fill();
+            }
+
+            checkCollision(player, segX, segY) {
+                const anchorX = segX + this.relX;
+                const endX = anchorX + this.length * Math.sin(this.currentAngle);
+                const endY = this.anchorY + this.length * Math.cos(this.currentAngle);
+
+                // Circle-Rect collision approx
+                const px = player.x + player.width / 2;
+                const py = player.y + player.height / 2;
+
+                const dx = px - endX;
+                const dy = py - endY;
+                const dist = Math.sqrt(dx * dx + dy * dy);
+
+                // Roughly check distance from center of player to center of blade
+                if (dist < this.bladeRadius + Math.min(player.width, player.height) / 2) {
+                    return true;
+                }
+                return false;
+            }
+        }
+
+        class RiftObstacle extends Obstacle {
+            constructor(relX) {
+                super('rift', relX);
+                this.width = 100;
+                this.height = window.innerHeight;
+                this.isTriggered = false;
+                this.time = 0;
+            }
+
+            update(dt, speed) {
+                this.time += dt;
+            }
+
+            render(ctx, segX, segY) {
+                if (this.isTriggered) return;
+
+                const drawX = segX + this.relX;
+                const drawY = window.innerHeight / 2 - 50;
+
+                ctx.save();
+                ctx.globalCompositeOperation = 'screen';
+
+                // Pulsing glow
+                const pulse = Math.abs(Math.sin(this.time * 5));
+                const gradient = ctx.createRadialGradient(drawX + 50, drawY, 10, drawX + 50, drawY, 150 + pulse * 50);
+                gradient.addColorStop(0, 'rgba(200, 255, 255, 1)');
+                gradient.addColorStop(0.2, 'rgba(0, 255, 255, 0.8)');
+                gradient.addColorStop(0.5, 'rgba(255, 0, 255, 0.4)');
+                gradient.addColorStop(1, 'rgba(0, 0, 0, 0)');
+
+                ctx.fillStyle = gradient;
+                ctx.beginPath();
+                ctx.ellipse(drawX + 50, drawY, 60 + pulse * 20, 200 + pulse * 40, 0, 0, Math.PI * 2);
+                ctx.fill();
+
+                // Inner tear
+                ctx.fillStyle = '#fff';
+                ctx.beginPath();
+                ctx.ellipse(drawX + 50, drawY, 10, 100, 0, 0, Math.PI * 2);
+                ctx.fill();
+
+                ctx.restore();
+            }
+
+            checkCollision(player, segX, segY) {
+                if (this.isTriggered) return false;
+                const drawX = segX + this.relX;
+                const obsBox = {
+                    x: drawX + 30, // narrower hitbox
+                    y: 0,
+                    width: 40,
+                    height: window.innerHeight
+                };
+                return checkCollision(player, obsBox);
+            }
+        }
+
+        class WorldGenerator {
+            constructor(game) {
+                this.game = game;
+                this.segments = [];
+                this.totalDistance = 0;
+                this.zone = 'Outer Ruins';
+
+                this.pixelsPerMeter = 50;
+
+                // Emitting the "Void" Collapse that chases the player
+                this.collapseX = -1000;
+                this.collapseActive = false; // Activates after 500m
+
+                this.nextRiftThreshold = 500;
+                this.forceRiftSpawn = false;
+
+                // Initialize with starting flat run
+                this.addSegment(SegmentType.FLAT_RUN, 0, window.innerWidth * 1.5, 0);
+            }
+
+            addSegment(type, startX, length, gapWidth, hasWallLeft = false, hasWallRight = false) {
+                const seg = new Segment(type, startX, length, gapWidth, hasWallLeft, hasWallRight);
+                this.segments.push(seg);
+                return seg;
+            }
+
+            update(dt, speedMultiplier, player) {
+                const baseSpeed = 400; // px per second
+                const speed = baseSpeed * speedMultiplier;
+
+                this.totalDistance += (speed * dt) / this.pixelsPerMeter;
+
+                if (this.totalDistance >= this.nextRiftThreshold) {
+                    this.forceRiftSpawn = true;
+                    this.nextRiftThreshold += 500;
+                }
+
+                // Determine if collapse is active
+                if (!this.collapseActive && this.totalDistance > 500) {
+                    this.collapseActive = true;
+                }
+
+                if (this.collapseActive && player.state !== PlayerState.DEAD) {
+                    // The collapse moves at a fixed world speed equivalent to ~1.3 multiplier.
+                    // If player's multiplier drops below that, it catches up.
+                    const collapseSpeed = baseSpeed * 1.35;
+                    this.collapseX += (collapseSpeed - speed) * dt;
+
+                    if (this.collapseX < -1500) this.collapseX = -1500; // tether
+
+                    // Emit debris at the collapse front
+                    if (this.collapseX > -800) {
+                        this.game.particles.emit(this.collapseX, Math.random() * window.innerHeight, 2, {
+                            angle: -Math.PI / 4, spread: Math.PI, minSpeed: 50, maxSpeed: 200,
+                            minLife: 0.5, maxLife: 1.0, minSize: 3, maxSize: 10, color: '#2b2a26'
+                        });
+                        this.game.camera.addShake(0.5); // Constant low rumble when near
+                    }
+
+                    // Kill player if swallowed
+                    if (player.x < this.collapseX + 40) {
+                        player.state = PlayerState.DEAD;
+                        this.game.camera.addShake(15);
+                        this.game.audio.playDeath();
+                    }
+                }
+
+                // Update and cull segments
+                let lastSegX = 0;
+                for (let i = this.segments.length - 1; i >= 0; i--) {
+                    const seg = this.segments[i];
+                    seg.update(dt, speed);
+
+                    if (seg.x + seg.width > lastSegX) {
+                        lastSegX = seg.x + seg.width;
+                    }
+
+                    // Cull off-screen right
+                    if (seg.x + seg.width < -200) {
+                        this.segments.splice(i, 1);
+                    }
+                }
+
+                // Spawn new segments ahead
+                const safeZone = window.innerWidth * 1.5;
+                if (lastSegX < safeZone) {
+                    this.generateNextSequence(lastSegX);
+                }
+
+                // Check collisions
+                this.checkCollisions(player, dt); // pass dt here
+            }
+
+            generateNextSequence(startX) {
+                if (this.forceRiftSpawn) {
+                    this.forceRiftSpawn = false;
+                    let length = 800;
+                    let segFlat = this.addSegment(SegmentType.RIFT_PORTAL, startX, length, 0);
+                    segFlat.addObstacle(new RiftObstacle(length / 2));
+                    return;
+                }
+
+                // Difficulty scales up to 1.0 at 5000 distance
+                let difficulty = Math.min(1.0, this.game.distance / 5000);
+
+                // Base length gets shorter as things get harder (more frequent obstacles)
+                let baseLength = 500 - (difficulty * 200);
+                let length = baseLength + Math.random() * 200;
+                let nextX = startX;
+
+                const rand = Math.random();
+
+                // Base probabilities based on difficulty
+                const pGap = 0.5 + difficulty * 0.3;     // 50% to 80%
+                const pArch = 0.3 + difficulty * 0.3;    // 30% to 60%
+                const pWall = 0.2 + difficulty * 0.4;    // 20% to 60%
+                const pVine = 0.1 + difficulty * 0.4;    // 10% to 50%
+                const pPendulum = difficulty * 0.5;      // 0% to 50% starts spawning later
+                const pCollapsing = difficulty * 0.4;    // 0% to 40%
+
+                // Normalize and stack probabilities
+                const sum = pGap + pArch + pWall + pVine + pPendulum + pCollapsing + 1.0; // 1.0 is flat weight
+                const roll = rand * sum;
+
+                let currentStack = 0;
+
+                if (roll < (currentStack += pGap)) {
+                    // Gap
+                    const gap = 150 + Math.random() * (150 + difficulty * 150);
+                    let segGap = this.addSegment(SegmentType.GAP_JUMP, nextX, gap, gap);
+                    nextX += gap;
+
+                    let segFlat = this.addSegment(SegmentType.FLAT_RUN, nextX, length, 0);
+                    nextX += length;
+                } else if (roll < (currentStack += pArch)) {
+                    // Archway
+                    let segFlat = this.addSegment(SegmentType.SLIDE_ARCHWAY, nextX, length, 0);
+                    segFlat.addObstacle(new ArchwayObstacle(length / 2));
+                    nextX += length;
+                } else if (roll < (currentStack += pPendulum)) {
+                    // Pendulum right in the middle of a flat run
+                    let segFlat = this.addSegment(SegmentType.FLAT_RUN, nextX, length, 0);
+                    segFlat.addObstacle(new SwingingPendulum(length / 2));
+                    nextX += length;
+                } else if (roll < (currentStack += pWall)) {
+                    // Wallrun
+                    // Create gap then wall instead to force wallrun
+                    const gap = 300 + Math.random() * 200;
+                    let side = Math.random() > 0.5;
+                    let segGapWall = this.addSegment(SegmentType.WALL_RUN_LEFT, nextX, gap, gap, side, !side);
+                    nextX += gap;
+
+                    let segFlat = this.addSegment(SegmentType.FLAT_RUN, nextX, length, 0);
+                    nextX += length;
+                } else if (roll < (currentStack += pVine)) {
+                    // Vine
+                    const gap = 300 + Math.random() * 150;
+                    let segVine = this.addSegment(SegmentType.VINE_CHASM, nextX, gap, gap);
+                    segVine.addObstacle(new VineObstacle(gap / 2));
+                    nextX += gap;
+
+                    let segFlat = this.addSegment(SegmentType.FLAT_RUN, nextX, length, 0);
+                    nextX += length;
+                } else if (roll < (currentStack += pCollapsing)) {
+                    // Collapsing Bridge
+                    let segCol = this.addSegment(SegmentType.COLLAPSING_BRIDGE, nextX, length, 0);
+                    nextX += length;
+                } else {
+                    // Flat
+                    let segFlat = this.addSegment(SegmentType.FLAT_RUN, nextX, length, 0);
+                    nextX += length;
+                }
+            }
+
+            checkCollisions(player, dt) {
+                let onPlatform = false;
+                let platformY = window.innerHeight; // abyss
+
+                // Only consider collision if center bottom of player is roughly inside horizontal bounds of segment
+                const checkX = player.x + player.width / 2;
+                const checkY = player.y + player.height;
+                let activeSeg = null;
+
+                for (const seg of this.segments) {
+                    // Check obstacles first
+                    for (const obs of seg.obstacles) {
+                        if (obs.checkCollision(player, seg.x, seg.y)) {
+                            if (obs instanceof RiftObstacle) {
+                                obs.isTriggered = true;
+                                this.game.triggerRiftTransition();
+                            } else {
+                                player.state = PlayerState.DEAD;
+                                return;
+                            }
+                        }
+                    }
+
+                    if (seg.gapWidth >= seg.width) continue; // It's a gap
+
+                    // X overlap
+                    if (checkX >= seg.x && checkX <= seg.x + seg.width) {
+                        onPlatform = true;
+                        platformY = seg.y;
+                        activeSeg = seg;
+                        break;
+                    }
+                }
+
+                if (onPlatform) {
+                    if (activeSeg && activeSeg.isCollapsing && !activeSeg.isFalling) {
+                        activeSeg.collapseTimer -= dt;
+
+                        // Rumble particles
+                        if (Math.random() < 0.2) {
+                            this.game.particles.emit(checkX + (Math.random() - 0.5) * 40, platformY, 2, {
+                                angle: -Math.PI / 2, spread: Math.PI, minSpeed: 10, maxSpeed: 40,
+                                minLife: 0.2, maxLife: 0.4, minSize: 1, maxSize: 3, color: '#5d5b54'
+                            });
+                        }
+
+                        if (activeSeg.collapseTimer <= 0) {
+                            activeSeg.isFalling = true;
+                            this.game.camera.addShake(4);
+                            this.game.audio.playSound(100, 0.4, 'sawtooth', 50, 0.4);
+                        }
+                    }
+
+                    // Snap to top
+                    if (player.y + player.height >= platformY - 5 && player.velocityY >= 0) {
+                        // Check for landing impact BEFORE setting isGrounded to true
+                        if (!player.isGrounded) {
+                            this.game.camera.addShake(player.velocityY > 800 ? 5 : 2);
+                            this.game.audio.playLand();
+                            // Squash on landing
+                            player.scaleX = 1.3;
+                            player.scaleY = 0.7;
+                            player.targetScaleX = 1.0;
+                            player.targetScaleY = 1.0;
+                            this.game.particles.emit(player.x + player.width / 2, platformY, 15, {
+                                angle: -Math.PI / 2, spread: Math.PI / 2,
+                                minSpeed: 50, maxSpeed: 200,
+                                minLife: 0.2, maxLife: 0.5,
+                                minSize: 2, maxSize: 5,
+                                color: '#8B7355'
+                            });
+                        }
+                        player.y = platformY - player.height;
+                        player.velocityY = 0;
+                        player.isGrounded = true;
+                        if (player.state === PlayerState.FALLING || player.state === PlayerState.JUMPING) {
+                            player.state = PlayerState.SPRINTING;
+                        }
+                    } else if (player.y + player.height < platformY) {
+                        player.isGrounded = false;
+                    }
+                } else {
+                    // In a gap — activate coyote time
+                    if (player.isGrounded) {
+                        player.coyoteTimer = player.coyoteTime;
+                    }
+                    player.isGrounded = false;
+                    if ((player.state === PlayerState.SPRINTING || player.state === PlayerState.SLIDING) && player.coyoteTimer <= 0) {
+                        player.state = PlayerState.FALLING;
+                    }
+                }
+
+                if (player.y > window.innerHeight) {
+                    if (player.state !== PlayerState.DEAD) {
+                        this.game.audio.playDeath();
+                    }
+                    player.state = PlayerState.DEAD; // Tell game loop player is dead
+                }
+            }
+
+            render(ctx) {
+                for (const seg of this.segments) {
+                    seg.render(ctx);
+                }
+
+                if (this.collapseActive && this.collapseX > -1000) {
+                    ctx.save();
+                    // Draw a jagged wall of destruction
+                    const gradient = ctx.createLinearGradient(this.collapseX - 400, 0, this.collapseX + 150, 0);
+                    gradient.addColorStop(0, 'rgba(15, 10, 5, 1)');
+                    gradient.addColorStop(0.8, 'rgba(25, 15, 10, 0.9)');
+                    gradient.addColorStop(1, 'rgba(40, 20, 10, 0)');
+
+                    ctx.fillStyle = gradient;
+                    ctx.fillRect(0, 0, this.collapseX + 150, window.innerHeight);
+
+                    // Front destruction edge
+                    ctx.fillStyle = '#1c1b18';
+                    ctx.beginPath();
+                    ctx.moveTo(this.collapseX, 0);
+                    for (let y = 0; y <= window.innerHeight; y += 40) {
+                        ctx.lineTo(this.collapseX + Math.random() * 60, y);
+                    }
+                    ctx.lineTo(0, window.innerHeight);
+                    ctx.lineTo(0, 0);
+                    ctx.fill();
+                    ctx.restore();
+                }
+            }
+        }
+
+        // ── GAME MANAGER (Main Class) ──
+        class Game {
+            constructor() {
+                this.canvas = document.getElementById('gameCanvas');
+                this.ctx = this.canvas.getContext('2d');
+                this.state = GameState.MENU;
+                this.lastTime = 0;
+                this.deltaTime = 0;
+                this.gameSpeed = 1.0;
+
+                // Systems
+                this.input = new InputBuffer();
+                this.momentum = new MomentumSystem();
+                this.camera = new Camera();
+                this.particles = new ParticleSystem();
+                this.audio = new AudioSystem();
+                this.player = new Player(this);
+                this.worldGen = new WorldGenerator(this);
+
+                // Score placeholder
+                this.bestDistance = parseFloat(localStorage.getItem('wildrift_best')) || 0;
+                this.distance = 0;
+                this.score = 0; // Pure score affected by multiplier
+                this.bestScore = parseFloat(localStorage.getItem('wildrift_best_score')) || 0;
+
+                this.isDying = false;
+
+                // Time tracking for animations
+                this.time = 0;
+                this.currentZoneIndex = 0;
+                this.targetZoneIndex = 0;
+                this.zoneTransitionTimer = 0;
+                this.zoneTransitionDuration = 1.0;
+                this.flashTimer = 0;
+
+                // Zone name flash
+                this.zoneNameFlash = '';
+                this.zoneNameTimer = 0;
+
+                // Combo pop
+                this.comboPopScale = 1.0;
+                this.lastChainCount = 0;
+
+                // Death messages
+                this.deathMessages = ['YOU FELL.', 'THE RUINS CLAIMED YOU.', 'MOMENTUM LOST.', 'THE ABYSS AWAITS.', 'NOT FAST ENOUGH.'];
+                this.currentDeathMsg = '';
+                this.isNewRecord = false;
+
+                // Tutorial
+                this.tutorialShown = { jump: false, slide: false, vine: false };
+                this.tutorialText = '';
+                this.tutorialTimer = 0;
+
+                // Menu system
+                this.menuScreen = MenuScreen.MAIN;
+                this.menuSelection = 0;
+                this.settingsSelection = 0;
+                this.adminSelection = 0;
+                this.isAdminRun = false;
+
+                // Mouse tracking
+                this.mouseX = 0;
+                this.mouseY = 0;
+
+                // FPS counter
+                this.fps = 0;
+                this.fpsCounter = 0;
+                this.fpsTimer = 0;
+
+                // Game settings
+                this.gameSettings = {
+                    masterVolume: 80,
+                    sfxVolume: 100,
+                    musicVolume: 70,
+                    screenShake: 100,
+                    speedLines: 2,
+                    cameraDistance: 1,
+                    showFPS: 0,
+                };
+                const savedSettings = localStorage.getItem('wildrift_settings');
+                if (savedSettings) {
+                    try { Object.assign(this.gameSettings, JSON.parse(savedSettings)); } catch (e) { }
+                }
+
+                // Admin settings
+                this.adminSettings = {
+                    startZone: 0,
+                    startMomentum: 30,
+                    godMode: 0,
+                    infiniteMomentum: 0,
+                    disableCollapse: 0,
+                    obstacleDensity: 2,
+                    showHitboxes: 0,
+                    gameSpeedMultiplier: 100,
+                };
+            }
+
+            resizeCanvas() {
+                this.canvas.width = window.innerWidth;
+                this.canvas.height = window.innerHeight;
+            }
+
+            start() {
+                this.resizeCanvas();
+                window.addEventListener('resize', () => this.resizeCanvas());
+
+                // Mouse tracking for menus
+                this.canvas.addEventListener('mousemove', (e) => {
+                    const rect = this.canvas.getBoundingClientRect();
+                    this.mouseX = (e.clientX - rect.left) * (this.canvas.width / rect.width);
+                    this.mouseY = (e.clientY - rect.top) * (this.canvas.height / rect.height);
+                });
+                this.canvas.addEventListener('click', (e) => {
+                    if (this.state === GameState.MENU) {
+                        this.handleMenuClick(this.mouseX, this.mouseY);
+                    }
+                });
+
+                requestAnimationFrame((t) => this.loop(t));
+            }
+
+            loop(timestamp) {
+                const rawDt = Math.min((timestamp - this.lastTime) / 1000, 0.05);
+                this.deltaTime = rawDt * this.gameSpeed;
+                this.lastTime = timestamp;
+
+                this.time += rawDt;
+
+                // FPS counter
+                this.fpsCounter++;
+                this.fpsTimer += rawDt;
+                if (this.fpsTimer >= 1.0) {
+                    this.fps = this.fpsCounter;
+                    this.fpsCounter = 0;
+                    this.fpsTimer = 0;
+                }
+
+                this.update(this.deltaTime, rawDt);
+                this.render();
+
+                requestAnimationFrame((t) => this.loop(t));
+            }
+
+            update(dt, rawDt) {
+                this.input.update(rawDt);
+
+                if (this.currentZoneIndex !== this.targetZoneIndex) {
+                    this.zoneTransitionTimer += rawDt;
+                    if (this.zoneTransitionTimer >= this.zoneTransitionDuration) {
+                        this.currentZoneIndex = this.targetZoneIndex;
+                        this.zoneTransitionTimer = 0;
+                    }
+                }
+                if (this.flashTimer > 0) {
+                    this.flashTimer -= rawDt;
+                }
+                if (this.zoneNameTimer > 0) {
+                    this.zoneNameTimer -= rawDt;
+                }
+
+                switch (this.state) {
+                    case GameState.MENU:
+                        switch (this.menuScreen) {
+                            case MenuScreen.MAIN:
+                                if (this.input.consume('jump')) {
+                                    this.menuSelection = (this.menuSelection - 1 + 5) % 5;
+                                    this.audio.playSound(400, 0.05, 'sine', 500, 0.05);
+                                }
+                                if (this.input.consume('slide')) {
+                                    this.menuSelection = (this.menuSelection + 1) % 5;
+                                    this.audio.playSound(400, 0.05, 'sine', 300, 0.05);
+                                }
+                                if (this.input.consume('start')) {
+                                    this.audio.init();
+                                    const actions = ['start', 'settings', 'howToPlay', 'admin', 'credits'];
+                                    this.handleMenuAction(actions[this.menuSelection]);
+                                }
+                                // Mouse hover
+                                const panelW = 380;
+                                const panelX = this.canvas.width / 2 - panelW / 2;
+                                const panelY = this.canvas.height * 0.35;
+                                const itemStartY = panelY + 40;
+                                const itemSpacing = 55;
+                                for (let i = 0; i < 5; i++) {
+                                    const itemY = itemStartY + i * itemSpacing;
+                                    if (this.mouseX >= panelX + 10 && this.mouseX <= panelX + panelW - 10 &&
+                                        this.mouseY >= itemY - 5 && this.mouseY <= itemY + 40) {
+                                        this.menuSelection = i;
+                                    }
+                                }
+                                break;
+                            case MenuScreen.SETTINGS:
+                                this.updateSettingsMenu();
+                                if (this.input.consume('pause')) {
+                                    this.menuScreen = MenuScreen.MAIN;
+                                    this.audio.playSound(300, 0.05, 'sine', 200, 0.05);
+                                }
+                                break;
+                            case MenuScreen.ADMIN:
+                                this.updateAdminMenu();
+                                if (this.input.consume('pause')) {
+                                    this.menuScreen = MenuScreen.MAIN;
+                                    this.audio.playSound(300, 0.05, 'sine', 200, 0.05);
+                                }
+                                break;
+                            case MenuScreen.CREDITS:
+                            case MenuScreen.HOW_TO_PLAY:
+                                if (this.input.consume('start') || this.input.consume('pause')) {
+                                    this.menuScreen = MenuScreen.MAIN;
+                                    this.audio.playSound(300, 0.05, 'sine', 200, 0.05);
+                                }
+                                break;
+                        }
+                        break;
+                    case GameState.PLAYING:
+                        this.player.update(dt, this.input, this.momentum);
+                        this.momentum.update(dt);
+                        this.camera.update(dt, this.momentum.momentum);
+                        this.audio.setMusicIntensity(this.momentum.momentum);
+
+                        const speedMult = 0.5 + this.momentum.momentum * 1.5;
+                        this.worldGen.update(dt, speedMult, this.player);
+
+                        const baseSpeed = 400; // px per second
+                        const worldSpeed = baseSpeed * speedMult;
+
+                        this.particles.update(dt);
+                        this.particles.updateScrolling(dt, worldSpeed);
+
+                        const distGained = (this.worldGen.totalDistance - this.distance);
+                        this.distance += distGained;
+                        this.score += distGained * this.momentum.multiplier;
+
+                        // Admin mode effects
+                        if (this.isAdminRun) {
+                            if (this.adminSettings.godMode === 1 && this.player.state === PlayerState.DEAD) {
+                                this.player.state = PlayerState.SPRINTING;
+                                this.player.y = window.innerHeight * 0.7 - this.player.height;
+                                this.player.velocityY = 0;
+                                this.player.isGrounded = true;
+                                this.isDying = false;
+                            }
+                            if (this.adminSettings.infiniteMomentum === 1) {
+                                this.momentum.momentum = 1.0;
+                            }
+                            if (this.adminSettings.disableCollapse === 1) {
+                                this.worldGen.collapseActive = false;
+                                this.worldGen.collapseX = -2000;
+                            }
+                        }
+
+                        if (this.player.state === PlayerState.DEAD && !this.isDying) {
+                            this.die();
+                        }
+
+                        // Pause toggle
+                        if (this.input.consume('pause') && !this.isDying) {
+                            this.state = GameState.PAUSED;
+                        }
+
+                        // Combo pop animation
+                        if (this.momentum.chainCount > this.lastChainCount && this.momentum.chainCount > 0) {
+                            this.comboPopScale = 1.5;
+                            this.audio.playSound(600 + this.momentum.chainCount * 50, 0.1, 'sine', 800 + this.momentum.chainCount * 50, 0.05);
+                        }
+                        this.lastChainCount = this.momentum.chainCount;
+                        this.comboPopScale += (1.0 - this.comboPopScale) * 0.1;
+
+                        // Golden sparkles for Perfect Flow
+                        if (this.momentum.chainCount >= 13 && Math.random() < 0.3) {
+                            this.particles.emit(this.player.x + this.player.width / 2, this.player.y + this.player.height / 2, 1, {
+                                angle: Math.PI + Math.random(), spread: 0.5,
+                                minSpeed: 30, maxSpeed: 100,
+                                minLife: 0.3, maxLife: 0.8,
+                                minSize: 2, maxSize: 5,
+                                color: '#ffd700'
+                            });
+                        }
+
+                        // Tutorial prompts for first 200m
+                        this.tutorialTimer = Math.max(0, this.tutorialTimer - dt);
+                        break;
+                    case GameState.DEAD:
+                        if (this.input.consume('start')) {
+                            this.startGameSession();
+                        } else if (this.input.isPressed(Keys.M)) {
+                            this.state = GameState.MENU;
+                            this.menuScreen = MenuScreen.MAIN;
+                            this.menuSelection = 0;
+                        }
+                        break;
+                    case GameState.PAUSED:
+                        if (this.input.consume('pause') || this.input.consume('start')) {
+                            this.state = GameState.PLAYING;
+                        }
+                        break;
+                }
+            }
+
+            startGameSession() {
+                this.audio.init();
+                this.audio.startMusic();
+
+                this.state = GameState.PLAYING;
+                this.menuScreen = MenuScreen.MAIN;
+                this.isAdminRun = false;
+                this.distance = 0;
+                this.score = 0;
+                this.gameSpeed = 1.0;
+
+                this.momentum = new MomentumSystem();
+                this.camera = new Camera();
+                this.particles.clear();
+                this.worldGen = new WorldGenerator(this);
+                this.player = new Player(this);
+                this.isDying = false;
+                this.currentZoneIndex = 0;
+                this.targetZoneIndex = 0;
+                this.zoneTransitionTimer = 0;
+                this.flashTimer = 0;
+                this.zoneNameFlash = '';
+                this.zoneNameTimer = 0;
+                this.comboPopScale = 1.0;
+                this.lastChainCount = 0;
+                this.currentDeathMsg = '';
+                this.isNewRecord = false;
+                this.tutorialShown = { jump: false, slide: false, vine: false };
+                this.tutorialText = '';
+                this.tutorialTimer = 0;
+            }
+
+            die() {
+                if (this.isDying) return;
+                this.isDying = true;
+                this.currentDeathMsg = this.deathMessages[Math.floor(Math.random() * this.deathMessages.length)];
+
+                this.gameSpeed = 0.15; // Slow motion for 1.5s real-time
+                this.audio.stopMusic();
+
+                setTimeout(() => {
+                    this.state = GameState.DEAD;
+                    this.gameSpeed = 1.0;
+
+                    this.isNewRecord = false;
+                    if (!this.isAdminRun) {
+                        if (this.distance > this.bestDistance) {
+                            this.bestDistance = this.distance;
+                            localStorage.setItem('wildrift_best', this.bestDistance);
+                            this.isNewRecord = true;
+                        }
+                        if (this.score > this.bestScore) {
+                            this.bestScore = this.score;
+                            localStorage.setItem('wildrift_best_score', this.bestScore);
+                            this.isNewRecord = true;
+                        }
+                    }
+                }, 1500);
+            }
+
+            triggerRiftTransition() {
+                const zoneNames = ['Outer Ruins', 'Deep Temple', 'The Abyss Edge'];
+                if (this.targetZoneIndex < 2) {
+                    this.targetZoneIndex++;
+                    this.zoneNameFlash = zoneNames[this.targetZoneIndex] || '';
+                    this.zoneNameTimer = 2.0;
+                }
+                this.zoneTransitionTimer = 0;
+                this.flashTimer = 0.5;
+                this.camera.addShake(20);
+                this.audio.playSound(50, 0.5, 'square', 10, 1.0); // Synth boom
+                this.audio.playSound(800, 0.2, 'sine', 1, 0.5); // high pitch zing
+
+                // Crystal burst
+                for (let i = 0; i < 30; i++) {
+                    this.particles.emit(this.player.x + this.player.width / 2, this.player.y + this.player.height / 2, 1, {
+                        angle: Math.random() * Math.PI * 2, spread: 0,
+                        minSpeed: 200, maxSpeed: 800,
+                        minLife: 0.5, maxLife: 1.5,
+                        minSize: 4, maxSize: 12,
+                        color: Math.random() > 0.5 ? '#00ffff' : '#ff00ff'
+                    });
+                }
+
+                // Momentum boost
+                this.momentum.boost('gapJump');
+            }
+
+            render() {
+                this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+
+                // Background per state
+                switch (this.state) {
+                    case GameState.MENU:
+                        this.renderMenuBackground();
+                        switch (this.menuScreen) {
+                            case MenuScreen.MAIN: this.renderMainMenu(); break;
+                            case MenuScreen.SETTINGS: this.renderSettingsMenu(); break;
+                            case MenuScreen.ADMIN: this.renderAdminMenu(); break;
+                            case MenuScreen.HOW_TO_PLAY: this.renderHowToPlay(); break;
+                            case MenuScreen.CREDITS: this.renderCreditsScreen(); break;
+                        }
+                        break;
+                    case GameState.PLAYING:
+                        this.renderBackground();
+                        this.camera.apply(this.ctx, this.canvas.width, this.canvas.height);
+                        this.worldGen.render(this.ctx);
+                        this.particles.render(this.ctx);
+                        this.player.render(this.ctx, this.momentum.momentum);
+                        if (this.isAdminRun && this.adminSettings.showHitboxes === 1) {
+                            this.renderDebugHitboxes();
+                        }
+                        this.camera.remove(this.ctx);
+
+                        this.renderSpeedLines();
+                        this.renderVignette();
+                        this.renderHUD();
+                        this.renderZoneNameFlash();
+                        this.renderTutorial();
+
+                        if (this.flashTimer > 0) {
+                            this.ctx.fillStyle = `rgba(255, 255, 255, ${Math.min(1, this.flashTimer * 2)})`;
+                            this.ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
+                        }
+                        break;
+                    case GameState.DEAD:
+                        this.renderBackground();
+                        this.camera.apply(this.ctx, this.canvas.width, this.canvas.height);
+                        this.worldGen.render(this.ctx);
+                        this.particles.render(this.ctx);
+                        this.player.render(this.ctx, 0);
+                        this.camera.remove(this.ctx);
+                        this.renderDeathScreen();
+                        break;
+                    case GameState.PAUSED:
+                        this.renderBackground();
+                        this.camera.apply(this.ctx, this.canvas.width, this.canvas.height);
+                        this.worldGen.render(this.ctx);
+                        this.particles.render(this.ctx);
+                        this.player.render(this.ctx, this.momentum.momentum);
+                        this.camera.remove(this.ctx);
+                        this.renderPauseScreen();
+                        break;
+                }
+            }
+
+            renderBackground() {
+                const ctx = this.ctx;
+                const w = this.canvas.width;
+                const h = this.canvas.height;
+
+                // Zone Configuration
+                const zones = [
+                    {
+                        d: 0,
+                        top: '#c8d9b8', mid: '#e5eed5', bot: '#8fa071',
+                        rayR: 255, rayG: 255, rayB: 200, rayA: 0.15,
+                        isl: '#657a55', can: '#2c401d', tree: '#1c2413'
+                    },
+                    {
+                        d: 500,
+                        top: '#101520', mid: '#2a3b5c', bot: '#182436',
+                        rayR: 100, rayG: 150, rayB: 255, rayA: 0.1,
+                        isl: '#1e2b3c', can: '#0f1722', tree: '#05080c'
+                    },
+                    {
+                        d: 1000,
+                        top: '#3b0000', mid: '#7a1010', bot: '#4a1111',
+                        rayR: 255, rayG: 50, rayB: 50, rayA: 0.15,
+                        isl: '#2b0a0a', can: '#1a0303', tree: '#0d0000'
+                    }
+                ];
+
+                let z1 = zones[this.currentZoneIndex] || zones[0];
+                let z2 = zones[this.targetZoneIndex] || zones[0];
+                let blend = 0;
+
+                if (this.currentZoneIndex !== this.targetZoneIndex) {
+                    blend = this.zoneTransitionTimer / this.zoneTransitionDuration;
+                    blend = Math.max(0, Math.min(1, blend));
+                }
+
+                let topColor = lerpColor(z1.top, z2.top, blend);
+                let midColor = lerpColor(z1.mid, z2.mid, blend);
+                let bottomColor = lerpColor(z1.bot, z2.bot, blend);
+
+                let rR = Math.round(lerp(z1.rayR, z2.rayR, blend));
+                let rG = Math.round(lerp(z1.rayG, z2.rayG, blend));
+                let rB = Math.round(lerp(z1.rayB, z2.rayB, blend));
+                let rA = lerp(z1.rayA, z2.rayA, blend);
+                let godRayColor = `rgba(${rR}, ${rG}, ${rB}, ${rA})`;
+
+                let islandColor = lerpColor(z1.isl, z2.isl, blend);
+                let canopyColor = lerpColor(z1.can, z2.can, blend);
+                let treeColor = lerpColor(z1.tree, z2.tree, blend);
+
+                const gradient = ctx.createLinearGradient(0, 0, 0, h);
+                gradient.addColorStop(0, topColor);
+                gradient.addColorStop(0.5, midColor);
+                gradient.addColorStop(1, bottomColor);
+
+                ctx.fillStyle = gradient;
+                ctx.fillRect(0, 0, w, h);
+
+                // God Rays
+                ctx.save();
+                ctx.globalCompositeOperation = 'overlay';
+                ctx.fillStyle = godRayColor;
+                for (let i = 0; i < 5; i++) {
+                    ctx.beginPath();
+                    ctx.moveTo(w * 0.7, -100); // Ray source top rightish
+                    ctx.lineTo(w * 0.1 + i * 300, h + 100);
+                    ctx.lineTo(w * 0.3 + i * 300, h + 100);
+                    ctx.fill();
+                }
+                ctx.restore();
+
+                // Parallax 1: Distant Floating Islands/Mountains
+                ctx.fillStyle = islandColor;
+                for (let i = 0; i < 6; i++) {
+                    let offset = ((i * 500) - (this.distance * 0.05 * 50)) % 3000;
+                    if (offset < 0) offset += 3000;
+                    let mx = offset - 500;
+
+                    // Draw island
+                    ctx.beginPath();
+                    ctx.moveTo(mx, h * 0.3 + Math.sin(i) * 50);
+                    ctx.lineTo(mx + 200, h * 0.3 + Math.sin(i) * 50);
+                    ctx.lineTo(mx + 150, h * 0.5);
+                    ctx.lineTo(mx + 50, h * 0.5);
+                    ctx.fill();
+
+                    // Ruins on island
+                    ctx.fillRect(mx + 50, h * 0.3 - 40 + Math.sin(i) * 50, 40, 40);
+                    ctx.fillRect(mx + 110, h * 0.3 - 60 + Math.sin(i) * 50, 30, 60);
+                }
+
+                // Parallax 2: Jungle Canopy
+                ctx.fillStyle = canopyColor;
+                ctx.save();
+                let scrollX2 = this.distance * 0.2 * 50;
+                ctx.translate(-(scrollX2 % 100), 0);
+                ctx.beginPath();
+                ctx.moveTo(-100, h);
+                for (let i = -100; i < w + 200; i += 100) {
+                    let worldX = i + Math.floor(scrollX2 / 100) * 100;
+                    ctx.lineTo(i, h * 0.6 + Math.sin(worldX * 0.01) * 100);
+                }
+                ctx.lineTo(w + 200, h);
+                ctx.fill();
+                ctx.restore();
+
+                // Parallax 3: Huge Foreground Tree Trunks passing by
+                ctx.fillStyle = treeColor;
+                for (let i = 0; i < 3; i++) {
+                    let offset = ((i * 800) - (this.distance * 0.5 * 50)) % 2400;
+                    if (offset < 0) offset += 2400;
+                    let tx = offset - 300;
+
+                    ctx.fillRect(tx, 0, 150, h);
+
+                    // Vines on tree
+                    ctx.strokeStyle = canopyColor;
+                    ctx.lineWidth = 10;
+                    ctx.beginPath();
+                    ctx.moveTo(tx + 20, 0);
+                    ctx.quadraticCurveTo(tx - 20, h / 2, tx + 40, h);
+                    ctx.stroke();
+                }
+            }
+
+            renderSpeedLines() {
+                if (this.momentum.momentum < 0.6) return;
+
+                const ctx = this.ctx;
+                const w = this.canvas.width;
+                const h = this.canvas.height;
+
+                const intensity = (this.momentum.momentum - 0.6) / 0.4;
+                ctx.strokeStyle = `rgba(255, 255, 255, ${intensity * 0.2})`;
+                ctx.lineWidth = 2;
+
+                ctx.beginPath();
+                for (let i = 0; i < 10 + intensity * 20; i++) {
+                    const y = Math.random() * h;
+                    const len = 50 + Math.random() * 200;
+                    // Move lines faster
+                    const x = (w + len) - ((this.time * 2000 + i * 1234) % (w * 2));
+                    ctx.moveTo(x, y);
+                    ctx.lineTo(x + len, y);
+                }
+                ctx.stroke();
+            }
+
+            // ══════════════════════════════════════════
+            // MENU SYSTEM — All rendering & logic methods
+            // ══════════════════════════════════════════
+
+            renderMenuBackground() {
+                const ctx = this.ctx;
+                const w = this.canvas.width;
+                const h = this.canvas.height;
+
+                // LAYER 1: Deep sky gradient
+                const skyGrad = ctx.createLinearGradient(0, 0, 0, h);
+                skyGrad.addColorStop(0, '#0a0a1a');
+                skyGrad.addColorStop(0.3, '#1a0a2e');
+                skyGrad.addColorStop(0.6, '#cc5500');
+                skyGrad.addColorStop(0.8, '#ff8800');
+                skyGrad.addColorStop(1.0, '#ffcc44');
+                ctx.fillStyle = skyGrad;
+                ctx.fillRect(0, 0, w, h);
+
+                // LAYER 2: Animated stars
+                ctx.fillStyle = '#fff';
+                for (let i = 0; i < 50; i++) {
+                    const sx = ((i * 137.5 + this.time * 3) % w);
+                    const sy = (i * 47.3) % (h * 0.35);
+                    const twinkle = Math.sin(this.time * 3 + i * 2.1) * 0.5 + 0.5;
+                    ctx.globalAlpha = twinkle * 0.6;
+                    const starSize = 1 + (i % 3);
+                    ctx.fillRect(sx, sy, starSize, starSize);
+                }
+                ctx.globalAlpha = 1.0;
+
+                // LAYER 3: Temple silhouettes
+                ctx.fillStyle = '#1a0a2a';
+                const templeX = w * 0.5 - 150;
+                const templeY = h * 0.35;
+                ctx.beginPath();
+                ctx.moveTo(templeX, templeY + 200);
+                ctx.lineTo(templeX + 20, templeY + 80);
+                ctx.lineTo(templeX + 60, templeY + 40);
+                ctx.lineTo(templeX + 100, templeY);
+                ctx.lineTo(templeX + 140, templeY + 20);
+                ctx.lineTo(templeX + 200, templeY + 30);
+                ctx.lineTo(templeX + 250, templeY + 10);
+                ctx.lineTo(templeX + 300, templeY + 60);
+                ctx.lineTo(templeX + 300, templeY + 200);
+                ctx.fill();
+                ctx.fillStyle = '#120822';
+                for (let c = 0; c < 5; c++) {
+                    ctx.fillRect(templeX + 40 + c * 55, templeY + 40, 12, 160);
+                }
+                // Side ruins
+                ctx.fillStyle = '#150a25';
+                ctx.beginPath();
+                ctx.moveTo(-50, h * 0.5);
+                ctx.lineTo(0, h * 0.25);
+                ctx.lineTo(80, h * 0.3);
+                ctx.lineTo(120, h * 0.2);
+                ctx.lineTo(180, h * 0.35);
+                ctx.lineTo(200, h * 0.5);
+                ctx.fill();
+                ctx.beginPath();
+                ctx.moveTo(w + 50, h * 0.5);
+                ctx.lineTo(w, h * 0.28);
+                ctx.lineTo(w - 80, h * 0.32);
+                ctx.lineTo(w - 150, h * 0.22);
+                ctx.lineTo(w - 200, h * 0.38);
+                ctx.lineTo(w - 200, h * 0.5);
+                ctx.fill();
+
+                // LAYER 4: God rays
+                ctx.save();
+                ctx.globalCompositeOperation = 'screen';
+                for (let i = 0; i < 7; i++) {
+                    const sway = Math.sin(this.time * 0.4 + i * 0.9) * 50;
+                    const breathe = Math.sin(this.time * 0.6 + i * 1.3) * 0.02;
+                    ctx.fillStyle = `rgba(255, 180, 50, ${0.04 + breathe})`;
+                    ctx.beginPath();
+                    ctx.moveTo(w * 0.5 + sway, h * 0.6);
+                    ctx.lineTo(w * (0.05 + i * 0.14) + sway * 0.3, -50);
+                    ctx.lineTo(w * (0.1 + i * 0.14) + sway * 0.3, -50);
+                    ctx.fill();
+                }
+                ctx.restore();
+
+                // LAYER 5: Jungle canopy silhouette
+                ctx.fillStyle = '#050208';
+                ctx.beginPath();
+                ctx.moveTo(-20, h);
+                for (let x = -20; x <= w + 40; x += 60) {
+                    const treeHeight = h * 0.45 + Math.sin(x * 0.008 + 1) * 80 + Math.sin(x * 0.02) * 30;
+                    ctx.lineTo(x, treeHeight);
+                    ctx.lineTo(x + 30, treeHeight - 30 - (x * 31 % 20));
+                }
+                ctx.lineTo(w + 40, h);
+                ctx.fill();
+
+                // Hanging vines
+                ctx.strokeStyle = '#080310';
+                ctx.lineWidth = 3;
+                for (let v = 0; v < 6; v++) {
+                    const vx = v * (w / 5) + 50;
+                    const vy = h * 0.42 + Math.sin(v * 2) * 40;
+                    const sway = Math.sin(this.time * 0.8 + v * 1.5) * 15;
+                    ctx.beginPath();
+                    ctx.moveTo(vx, vy);
+                    ctx.quadraticCurveTo(vx + sway, vy + 80, vx + sway * 0.5, vy + 120 + Math.sin(v * 3) * 30);
+                    ctx.stroke();
+                }
+
+                // LAYER 6: Falling debris
+                ctx.fillStyle = 'rgba(100, 80, 50, 0.25)';
+                for (let d = 0; d < 15; d++) {
+                    const dx = ((d * 173 + this.time * (15 + d * 4)) % (w + 100)) - 50;
+                    const dy = ((this.time * (30 + d * 8) + d * 400) % (h + 100)) - 50;
+                    const dSize = 3 + (d % 4) * 2;
+                    const dRot = this.time * (0.5 + d * 0.2);
+                    ctx.save();
+                    ctx.translate(dx, dy);
+                    ctx.rotate(dRot);
+                    ctx.fillRect(-dSize / 2, -dSize / 2, dSize, dSize);
+                    ctx.restore();
+                }
+
+                // LAYER 7: Rising embers
+                for (let e = 0; e < 20; e++) {
+                    const ex = ((e * 97 + this.time * (8 + e * 2)) % (w + 40)) - 20;
+                    const ey = h - ((this.time * (20 + e * 5) + e * 200) % (h * 0.6));
+                    const eSize = 2 + Math.sin(e * 4 + this.time * 2) * 1;
+                    const eAlpha = 0.3 + Math.sin(this.time * 3 + e) * 0.2;
+                    ctx.fillStyle = `rgba(255, ${150 + e * 5}, 50, ${eAlpha})`;
+                    ctx.beginPath();
+                    ctx.arc(ex, ey, eSize, 0, Math.PI * 2);
+                    ctx.fill();
+                }
+
+                // LAYER 8: Ground mist
+                ctx.save();
+                for (let m = 0; m < 5; m++) {
+                    const mx = Math.sin(this.time * 0.3 + m * 2) * 150 + w * (m / 4);
+                    const my = h - 30 + Math.sin(this.time * 0.5 + m) * 10;
+                    const mAlpha = 0.06 + Math.sin(this.time * 0.4 + m * 1.7) * 0.03;
+                    ctx.fillStyle = `rgba(255, 200, 100, ${mAlpha})`;
+                    ctx.beginPath();
+                    ctx.ellipse(mx, my, 250, 30, 0, 0, Math.PI * 2);
+                    ctx.fill();
+                }
+                ctx.restore();
+            }
+
+            renderMenuPanel(x, y, width, height, title) {
+                const ctx = this.ctx;
+                ctx.save();
+                ctx.shadowColor = 'rgba(0, 0, 0, 0.8)';
+                ctx.shadowBlur = 40;
+                ctx.shadowOffsetY = 10;
+                const radius = 16;
+                ctx.beginPath();
+                ctx.moveTo(x + radius, y);
+                ctx.lineTo(x + width - radius, y);
+                ctx.quadraticCurveTo(x + width, y, x + width, y + radius);
+                ctx.lineTo(x + width, y + height - radius);
+                ctx.quadraticCurveTo(x + width, y + height, x + width - radius, y + height);
+                ctx.lineTo(x + radius, y + height);
+                ctx.quadraticCurveTo(x, y + height, x, y + height - radius);
+                ctx.lineTo(x, y + radius);
+                ctx.quadraticCurveTo(x, y, x + radius, y);
+                ctx.closePath();
+                ctx.fillStyle = 'rgba(8, 5, 15, 0.85)';
+                ctx.fill();
+                ctx.shadowBlur = 0;
+                ctx.shadowOffsetY = 0;
+                ctx.strokeStyle = 'rgba(255, 180, 50, 0.3)';
+                ctx.lineWidth = 1.5;
+                ctx.stroke();
+                ctx.strokeStyle = 'rgba(255, 200, 80, 0.6)';
+                ctx.lineWidth = 2;
+                ctx.beginPath();
+                ctx.moveTo(x + radius + 10, y + 1);
+                ctx.lineTo(x + width - radius - 10, y + 1);
+                ctx.stroke();
+                if (title) {
+                    ctx.fillStyle = 'rgba(255, 180, 50, 0.08)';
+                    ctx.fillRect(x + 1, y + 1, width - 2, 50);
+                    ctx.strokeStyle = 'rgba(255, 180, 50, 0.2)';
+                    ctx.lineWidth = 1;
+                    ctx.beginPath();
+                    ctx.moveTo(x + 20, y + 52);
+                    ctx.lineTo(x + width - 20, y + 52);
+                    ctx.stroke();
+                    ctx.font = "700 22px 'Segoe UI', sans-serif";
+                    ctx.fillStyle = '#ffd070';
+                    ctx.textAlign = 'center';
+                    ctx.fillText(title, x + width / 2, y + 35);
+                }
+                ctx.restore();
+            }
+
+            renderTitle() {
+                const ctx = this.ctx;
+                const w = this.canvas.width;
+                const titleY = this.canvas.height * 0.15;
+                ctx.save();
+                ctx.textAlign = 'center';
+                ctx.font = "900 90px 'Segoe UI', sans-serif";
+                ctx.fillStyle = 'rgba(0, 0, 0, 0.6)';
+                ctx.fillText('W I L D R I F T', w / 2 + 4, titleY + 4);
+                ctx.fillStyle = 'rgba(180, 80, 0, 0.4)';
+                ctx.fillText('W I L D R I F T', w / 2 + 2, titleY + 2);
+                const titleGrad = ctx.createLinearGradient(w / 2 - 300, titleY - 40, w / 2 + 300, titleY + 20);
+                titleGrad.addColorStop(0, '#ffd700');
+                titleGrad.addColorStop(0.3, '#ffffff');
+                titleGrad.addColorStop(0.5, '#ffd700');
+                titleGrad.addColorStop(0.7, '#ffaa00');
+                titleGrad.addColorStop(1, '#ffd700');
+                ctx.fillStyle = titleGrad;
+                ctx.fillText('W I L D R I F T', w / 2, titleY);
+                const glowPulse = Math.sin(this.time * 2) * 0.3 + 0.7;
+                ctx.shadowColor = `rgba(255, 180, 50, ${glowPulse * 0.8})`;
+                ctx.shadowBlur = 30 + glowPulse * 20;
+                ctx.fillStyle = 'rgba(255, 220, 100, 0.15)';
+                ctx.fillText('W I L D R I F T', w / 2, titleY);
+                ctx.shadowBlur = 0;
+                // Separator
+                const sepWidth = 350;
+                ctx.strokeStyle = 'rgba(255, 200, 80, 0.4)';
+                ctx.lineWidth = 1;
+                ctx.beginPath();
+                ctx.moveTo(w / 2 - sepWidth / 2, titleY + 20);
+                ctx.lineTo(w / 2 + sepWidth / 2, titleY + 20);
+                ctx.stroke();
+                // Diamond
+                ctx.fillStyle = 'rgba(255, 200, 80, 0.6)';
+                ctx.beginPath();
+                ctx.moveTo(w / 2, titleY + 14);
+                ctx.lineTo(w / 2 + 6, titleY + 20);
+                ctx.lineTo(w / 2, titleY + 26);
+                ctx.lineTo(w / 2 - 6, titleY + 20);
+                ctx.fill();
+                // Tagline
+                ctx.font = "italic 400 20px 'Segoe UI', sans-serif";
+                ctx.fillStyle = 'rgba(220, 200, 170, 0.9)';
+                ctx.fillText('"Speed is Life. Stop and You Die."', w / 2, titleY + 50);
+                ctx.restore();
+            }
+
+            renderMainMenu() {
+                const ctx = this.ctx;
+                const w = this.canvas.width;
+                const h = this.canvas.height;
+                this.renderTitle();
+                const panelW = 380;
+                const panelH = 360;
+                const panelX = w / 2 - panelW / 2;
+                const panelY = h * 0.35;
+                this.renderMenuPanel(panelX, panelY, panelW, panelH);
+                const menuItems = [
+                    { label: '\u25B6  START RUN', action: 'start' },
+                    { label: '\u2699  SETTINGS', action: 'settings' },
+                    { label: '\uD83C\uDFC6  HOW TO PLAY', action: 'howToPlay' },
+                    { label: '\uD83D\uDD27  ADMIN TOOLS', action: 'admin' },
+                    { label: '\uD83D\uDC65  CREDITS', action: 'credits' },
+                ];
+                ctx.save();
+                ctx.textAlign = 'center';
+                const itemStartY = panelY + 40;
+                const itemSpacing = 55;
+                for (let i = 0; i < menuItems.length; i++) {
+                    const itemY = itemStartY + i * itemSpacing;
+                    const isSelected = (this.menuSelection === i);
+                    if (isSelected) {
+                        const highlightGrad = ctx.createLinearGradient(panelX + 20, itemY, panelX + panelW - 20, itemY);
+                        highlightGrad.addColorStop(0, 'rgba(255, 180, 50, 0)');
+                        highlightGrad.addColorStop(0.2, 'rgba(255, 180, 50, 0.15)');
+                        highlightGrad.addColorStop(0.5, 'rgba(255, 180, 50, 0.2)');
+                        highlightGrad.addColorStop(0.8, 'rgba(255, 180, 50, 0.15)');
+                        highlightGrad.addColorStop(1, 'rgba(255, 180, 50, 0)');
+                        ctx.fillStyle = highlightGrad;
+                        ctx.fillRect(panelX + 10, itemY - 5, panelW - 20, 40);
+                        const arrowBounce = Math.sin(this.time * 6) * 5;
+                        ctx.fillStyle = '#ffd700';
+                        ctx.font = "700 20px 'Segoe UI', sans-serif";
+                        ctx.textAlign = 'left';
+                        ctx.fillText('\u203A', panelX + 25 + arrowBounce, itemY + 22);
+                        ctx.textAlign = 'right';
+                        ctx.fillText('\u2039', panelX + panelW - 25 - arrowBounce, itemY + 22);
+                        ctx.textAlign = 'center';
+                        ctx.font = "700 22px 'Segoe UI', sans-serif";
+                        ctx.fillStyle = '#ffd700';
+                        ctx.shadowColor = 'rgba(255, 200, 50, 0.5)';
+                        ctx.shadowBlur = 10;
+                    } else {
+                        ctx.font = "400 20px 'Segoe UI', sans-serif";
+                        ctx.fillStyle = 'rgba(200, 195, 180, 0.7)';
+                        ctx.shadowBlur = 0;
+                    }
+                    ctx.fillText(menuItems[i].label, w / 2, itemY + 22);
+                    ctx.shadowBlur = 0;
+                }
+                ctx.restore();
+                // Best scores
+                ctx.save();
+                ctx.textAlign = 'center';
+                ctx.font = "400 14px 'Segoe UI', sans-serif";
+                ctx.fillStyle = 'rgba(180, 170, 150, 0.5)';
+                ctx.fillText(`Best Distance: ${Math.floor(this.bestDistance)}m  \u00B7  Best Score: ${Math.floor(this.bestScore)}`, w / 2, panelY + panelH - 15);
+                ctx.restore();
+                // Bottom credits
+                ctx.save();
+                ctx.textAlign = 'center';
+                ctx.font = "400 14px 'Segoe UI', sans-serif";
+                ctx.fillStyle = 'rgba(150, 140, 120, 0.5)';
+                ctx.fillText('Game by Team Chat  \u00B7  Software Engineering Perspectives in Game Development', w / 2, h - 30);
+                ctx.textAlign = 'right';
+                ctx.fillText('v1.0.0', w - 20, h - 12);
+                ctx.restore();
+                // Keyboard hint
+                ctx.save();
+                ctx.textAlign = 'center';
+                ctx.font = "400 13px 'Segoe UI', sans-serif";
+                const hintAlpha = Math.sin(this.time * 2) * 0.2 + 0.4;
+                ctx.fillStyle = `rgba(180, 170, 150, ${hintAlpha})`;
+                ctx.fillText('\u2191\u2193 Navigate  \u00B7  ENTER Select  \u00B7  ESC Back', w / 2, h - 10);
+                ctx.restore();
+            }
+
+            handleMenuAction(action) {
+                switch (action) {
+                    case 'start':
+                        this.audio.playSound(300, 0.1, 'sine', 600, 0.1);
+                        this.startGameSession();
+                        break;
+                    case 'settings':
+                        this.menuScreen = MenuScreen.SETTINGS;
+                        this.settingsSelection = 0;
+                        this.audio.playSound(500, 0.05, 'sine', 600, 0.05);
+                        break;
+                    case 'howToPlay':
+                        this.menuScreen = MenuScreen.HOW_TO_PLAY;
+                        this.audio.playSound(500, 0.05, 'sine', 600, 0.05);
+                        break;
+                    case 'admin':
+                        this.menuScreen = MenuScreen.ADMIN;
+                        this.adminSelection = 0;
+                        this.audio.playSound(500, 0.05, 'sine', 600, 0.05);
+                        break;
+                    case 'credits':
+                        this.menuScreen = MenuScreen.CREDITS;
+                        this.audio.playSound(500, 0.05, 'sine', 600, 0.05);
+                        break;
+                }
+            }
+
+            handleMenuClick(mx, my) {
+                const w = this.canvas.width;
+                const h = this.canvas.height;
+                if (this.menuScreen === MenuScreen.MAIN) {
+                    const panelW = 380;
+                    const panelX = w / 2 - panelW / 2;
+                    const panelY = h * 0.35;
+                    const itemStartY = panelY + 40;
+                    const itemSpacing = 55;
+                    for (let i = 0; i < 5; i++) {
+                        const itemY = itemStartY + i * itemSpacing;
+                        if (mx >= panelX + 10 && mx <= panelX + panelW - 10 &&
+                            my >= itemY - 5 && my <= itemY + 40) {
+                            this.menuSelection = i;
+                            this.audio.init();
+                            const actions = ['start', 'settings', 'howToPlay', 'admin', 'credits'];
+                            this.handleMenuAction(actions[i]);
+                            return;
+                        }
+                    }
+                }
+            }
+
+            renderSettingsMenu() {
+                const ctx = this.ctx;
+                const w = this.canvas.width;
+                const h = this.canvas.height;
+                const panelW = 500;
+                const panelH = 450;
+                const panelX = w / 2 - panelW / 2;
+                const panelY = h * 0.2;
+                this.renderMenuPanel(panelX, panelY, panelW, panelH, '\u2699 SETTINGS');
+                const settings = [
+                    { label: 'Master Volume', key: 'masterVolume', type: 'slider', min: 0, max: 100, step: 10 },
+                    { label: 'SFX Volume', key: 'sfxVolume', type: 'slider', min: 0, max: 100, step: 10 },
+                    { label: 'Music Volume', key: 'musicVolume', type: 'slider', min: 0, max: 100, step: 10 },
+                    { label: 'Screen Shake', key: 'screenShake', type: 'slider', min: 0, max: 100, step: 10 },
+                    { label: 'Speed Lines', key: 'speedLines', type: 'toggle', options: ['OFF', 'LOW', 'HIGH'] },
+                    { label: 'Camera Distance', key: 'cameraDistance', type: 'toggle', options: ['CLOSE', 'DEFAULT', 'FAR'] },
+                    { label: 'Show FPS', key: 'showFPS', type: 'toggle', options: ['OFF', 'ON'] },
+                ];
+                ctx.save();
+                const startY = panelY + 70;
+                const itemSpacing = 48;
+                for (let i = 0; i < settings.length; i++) {
+                    const s = settings[i];
+                    const itemY = startY + i * itemSpacing;
+                    const isSelected = (this.settingsSelection === i);
+                    if (isSelected) {
+                        ctx.fillStyle = 'rgba(255, 180, 50, 0.1)';
+                        ctx.fillRect(panelX + 10, itemY - 5, panelW - 20, 38);
+                    }
+                    ctx.textAlign = 'left';
+                    ctx.font = `${isSelected ? '700' : '400'} 16px 'Segoe UI', sans-serif`;
+                    ctx.fillStyle = isSelected ? '#ffd700' : 'rgba(200, 190, 170, 0.8)';
+                    ctx.fillText(s.label, panelX + 30, itemY + 18);
+                    ctx.textAlign = 'right';
+                    const val = this.gameSettings[s.key];
+                    if (s.type === 'slider') {
+                        const barX = panelX + panelW - 200;
+                        const barY = itemY + 10;
+                        const barW = 130;
+                        const barH = 8;
+                        const fillRatio = (val - s.min) / (s.max - s.min);
+                        ctx.fillStyle = 'rgba(255, 255, 255, 0.1)';
+                        ctx.fillRect(barX, barY, barW, barH);
+                        ctx.fillStyle = isSelected ? '#ffd700' : 'rgba(255, 200, 100, 0.5)';
+                        ctx.fillRect(barX, barY, barW * fillRatio, barH);
+                        ctx.fillStyle = isSelected ? '#fff' : '#aaa';
+                        ctx.beginPath();
+                        ctx.arc(barX + barW * fillRatio, barY + barH / 2, 6, 0, Math.PI * 2);
+                        ctx.fill();
+                        ctx.font = "700 14px 'Segoe UI', sans-serif";
+                        ctx.fillStyle = isSelected ? '#ffd700' : '#aaa';
+                        ctx.fillText(`${Math.round(val)}%`, panelX + panelW - 30, itemY + 18);
+                    } else if (s.type === 'toggle') {
+                        ctx.font = "700 15px 'Segoe UI', sans-serif";
+                        ctx.fillStyle = isSelected ? '#ffd700' : '#aaa';
+                        ctx.fillText(`\u25C0 ${s.options[val]} \u25B6`, panelX + panelW - 30, itemY + 18);
+                    }
+                }
+                ctx.textAlign = 'center';
+                ctx.font = "400 14px 'Segoe UI', sans-serif";
+                ctx.fillStyle = 'rgba(150, 140, 120, 0.5)';
+                ctx.fillText('ESC to go back  \u00B7  \u2190\u2192 adjust  \u00B7  \u2191\u2193 navigate', w / 2, panelY + panelH - 15);
+                ctx.restore();
+            }
+
+            updateSettingsMenu() {
+                const settingKeys = ['masterVolume', 'sfxVolume', 'musicVolume', 'screenShake', 'speedLines', 'cameraDistance', 'showFPS'];
+                const settingMeta = {
+                    masterVolume: { type: 'slider', min: 0, max: 100, step: 10 },
+                    sfxVolume: { type: 'slider', min: 0, max: 100, step: 10 },
+                    musicVolume: { type: 'slider', min: 0, max: 100, step: 10 },
+                    screenShake: { type: 'slider', min: 0, max: 100, step: 10 },
+                    speedLines: { type: 'toggle', max: 2 },
+                    cameraDistance: { type: 'toggle', max: 2 },
+                    showFPS: { type: 'toggle', max: 1 },
+                };
+                if (this.input.consume('jump')) {
+                    this.settingsSelection = (this.settingsSelection - 1 + settingKeys.length) % settingKeys.length;
+                    this.audio.playSound(400, 0.03, 'sine', 500, 0.03);
+                }
+                if (this.input.consume('slide')) {
+                    this.settingsSelection = (this.settingsSelection + 1) % settingKeys.length;
+                    this.audio.playSound(400, 0.03, 'sine', 300, 0.03);
+                }
+                const key = settingKeys[this.settingsSelection];
+                const meta = settingMeta[key];
+                if (this.input.consume('left')) {
+                    if (meta.type === 'slider') {
+                        this.gameSettings[key] = Math.max(meta.min, this.gameSettings[key] - meta.step);
+                    } else {
+                        this.gameSettings[key] = Math.max(0, this.gameSettings[key] - 1);
+                    }
+                    this.applySettings();
+                    this.audio.playSound(350, 0.03, 'sine', 300, 0.03);
+                }
+                if (this.input.consume('right')) {
+                    if (meta.type === 'slider') {
+                        this.gameSettings[key] = Math.min(meta.max, this.gameSettings[key] + meta.step);
+                    } else {
+                        this.gameSettings[key] = Math.min(meta.max, this.gameSettings[key] + 1);
+                    }
+                    this.applySettings();
+                    this.audio.playSound(350, 0.03, 'sine', 400, 0.03);
+                }
+            }
+
+            applySettings() {
+                this.audio.masterGain.gain.value = this.gameSettings.masterVolume / 100 * 0.5;
+                localStorage.setItem('wildrift_settings', JSON.stringify(this.gameSettings));
+            }
+
+            renderAdminMenu() {
+                const ctx = this.ctx;
+                const w = this.canvas.width;
+                const h = this.canvas.height;
+                const panelW = 550;
+                const panelH = 500;
+                const panelX = w / 2 - panelW / 2;
+                const panelY = h * 0.15;
+                this.renderMenuPanel(panelX, panelY, panelW, panelH, '\uD83D\uDD27 ADMIN / DEBUG TOOLS');
+                ctx.save();
+                ctx.textAlign = 'center';
+                ctx.font = "italic 400 13px 'Segoe UI', sans-serif";
+                ctx.fillStyle = 'rgba(255, 150, 50, 0.5)';
+                ctx.fillText('\u26A0 Admin tools \u2014 scores will not be saved in admin mode', w / 2, panelY + 65);
+                const adminItems = [
+                    { label: 'Start from Zone', key: 'startZone', type: 'toggle', options: ['Outer Ruins (0m)', 'Deep Temple (300m)', 'Sky Canopy (800m)', 'The Abyss Edge (1500m)'] },
+                    { label: 'Starting Momentum', key: 'startMomentum', type: 'slider', min: 0, max: 100, step: 10 },
+                    { label: 'God Mode (No Death)', key: 'godMode', type: 'toggle', options: ['OFF', 'ON'] },
+                    { label: 'Infinite Momentum', key: 'infiniteMomentum', type: 'toggle', options: ['OFF', 'ON'] },
+                    { label: 'Disable Collapse', key: 'disableCollapse', type: 'toggle', options: ['OFF', 'ON'] },
+                    { label: 'Obstacle Density', key: 'obstacleDensity', type: 'toggle', options: ['NONE', 'LOW', 'NORMAL', 'HIGH', 'INSANE'] },
+                    { label: 'Show Hitboxes', key: 'showHitboxes', type: 'toggle', options: ['OFF', 'ON'] },
+                    { label: 'Game Speed', key: 'gameSpeedMultiplier', type: 'slider', min: 25, max: 300, step: 25 },
+                    { label: '\u25B6 START WITH THESE SETTINGS', key: 'adminStart', type: 'action' },
+                ];
+                const startY = panelY + 85;
+                const itemSpacing = 42;
+                for (let i = 0; i < adminItems.length; i++) {
+                    const item = adminItems[i];
+                    const itemY = startY + i * itemSpacing;
+                    const isSelected = (this.adminSelection === i);
+                    if (isSelected) {
+                        ctx.fillStyle = item.type === 'action' ? 'rgba(50, 255, 100, 0.12)' : 'rgba(255, 180, 50, 0.1)';
+                        ctx.fillRect(panelX + 10, itemY - 3, panelW - 20, 34);
+                    }
+                    ctx.textAlign = 'left';
+                    if (item.type === 'action') {
+                        ctx.font = `${isSelected ? '700' : '600'} 18px 'Segoe UI', sans-serif`;
+                        ctx.textAlign = 'center';
+                        ctx.fillStyle = isSelected ? '#50ff90' : 'rgba(100, 255, 150, 0.5)';
+                        ctx.fillText(item.label, w / 2, itemY + 20);
+                    } else {
+                        ctx.font = `${isSelected ? '700' : '400'} 15px 'Segoe UI', sans-serif`;
+                        ctx.fillStyle = isSelected ? '#ffd700' : 'rgba(200, 190, 170, 0.7)';
+                        ctx.fillText(item.label, panelX + 30, itemY + 18);
+                        ctx.textAlign = 'right';
+                        const val = this.adminSettings[item.key];
+                        if (item.type === 'slider') {
+                            const barX = panelX + panelW - 220;
+                            const barY = itemY + 10;
+                            const barW = 130;
+                            const barH = 7;
+                            const fillRatio = (val - item.min) / (item.max - item.min);
+                            ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
+                            ctx.fillRect(barX, barY, barW, barH);
+                            ctx.fillStyle = isSelected ? '#ffd700' : 'rgba(255, 200, 100, 0.4)';
+                            ctx.fillRect(barX, barY, barW * fillRatio, barH);
+                            ctx.fillStyle = isSelected ? '#fff' : '#888';
+                            ctx.beginPath();
+                            ctx.arc(barX + barW * fillRatio, barY + barH / 2, 5, 0, Math.PI * 2);
+                            ctx.fill();
+                            ctx.font = "700 13px 'Segoe UI', sans-serif";
+                            ctx.fillStyle = isSelected ? '#ffd700' : '#888';
+                            ctx.fillText(`${Math.round(val)}%`, panelX + panelW - 30, itemY + 18);
+                        } else if (item.type === 'toggle') {
+                            ctx.font = "700 14px 'Segoe UI', sans-serif";
+                            ctx.fillStyle = isSelected ? '#ffd700' : '#888';
+                            const optionText = item.options[val] || 'OFF';
+                            ctx.fillText(`\u25C0 ${optionText} \u25B6`, panelX + panelW - 30, itemY + 18);
+                        }
+                    }
+                }
+                ctx.textAlign = 'center';
+                ctx.font = "400 13px 'Segoe UI', sans-serif";
+                ctx.fillStyle = 'rgba(150, 140, 120, 0.4)';
+                ctx.fillText('ESC to go back  \u00B7  \u2190\u2192 adjust  \u00B7  \u2191\u2193 navigate  \u00B7  ENTER select', w / 2, panelY + panelH - 15);
+                ctx.restore();
+            }
+
+            updateAdminMenu() {
+                const adminKeys = ['startZone', 'startMomentum', 'godMode', 'infiniteMomentum',
+                    'disableCollapse', 'obstacleDensity', 'showHitboxes', 'gameSpeedMultiplier', 'adminStart'];
+                const adminMeta = {
+                    startZone: { type: 'toggle', max: 3 },
+                    startMomentum: { type: 'slider', min: 0, max: 100, step: 10 },
+                    godMode: { type: 'toggle', max: 1 },
+                    infiniteMomentum: { type: 'toggle', max: 1 },
+                    disableCollapse: { type: 'toggle', max: 1 },
+                    obstacleDensity: { type: 'toggle', max: 4 },
+                    showHitboxes: { type: 'toggle', max: 1 },
+                    gameSpeedMultiplier: { type: 'slider', min: 25, max: 300, step: 25 },
+                    adminStart: { type: 'action' },
+                };
+                if (this.input.consume('jump')) {
+                    this.adminSelection = (this.adminSelection - 1 + adminKeys.length) % adminKeys.length;
+                    this.audio.playSound(400, 0.03, 'sine', 500, 0.03);
+                }
+                if (this.input.consume('slide')) {
+                    this.adminSelection = (this.adminSelection + 1) % adminKeys.length;
+                    this.audio.playSound(400, 0.03, 'sine', 300, 0.03);
+                }
+                const key = adminKeys[this.adminSelection];
+                const meta = adminMeta[key];
+                if (meta.type === 'action') {
+                    if (this.input.consume('start')) {
+                        this.startAdminSession();
+                    }
+                } else if (meta.type === 'slider') {
+                    if (this.input.consume('left')) {
+                        this.adminSettings[key] = Math.max(meta.min, this.adminSettings[key] - meta.step);
+                    }
+                    if (this.input.consume('right')) {
+                        this.adminSettings[key] = Math.min(meta.max, this.adminSettings[key] + meta.step);
+                    }
+                } else if (meta.type === 'toggle') {
+                    if (this.input.consume('left')) {
+                        this.adminSettings[key] = Math.max(0, this.adminSettings[key] - 1);
+                    }
+                    if (this.input.consume('right')) {
+                        this.adminSettings[key] = Math.min(meta.max, this.adminSettings[key] + 1);
+                    }
+                }
+            }
+
+            startAdminSession() {
+                this.isAdminRun = true;
+                this.audio.init();
+                this.audio.playSound(200, 0.2, 'sine', 800, 0.2);
+                this.startGameSession();
+                this.isAdminRun = true; // Re-set after startGameSession resets it
+                const zoneDistances = [0, 300, 800, 1500];
+                this.targetZoneIndex = this.adminSettings.startZone;
+                this.currentZoneIndex = this.adminSettings.startZone;
+                this.distance = zoneDistances[this.adminSettings.startZone];
+                this.worldGen.totalDistance = this.distance;
+                this.momentum.momentum = this.adminSettings.startMomentum / 100;
+                this.worldGen.nextRiftThreshold = (this.adminSettings.startZone + 1) * 500;
+                const zoneNames = ['Outer Ruins', 'Deep Temple', 'Sky Canopy', 'The Abyss Edge'];
+                this.zoneNameFlash = zoneNames[this.adminSettings.startZone];
+                this.zoneNameTimer = 2.0;
+            }
+
+            renderHowToPlay() {
+                const ctx = this.ctx;
+                const w = this.canvas.width;
+                const h = this.canvas.height;
+                const panelW = 600;
+                const panelH = 480;
+                const panelX = w / 2 - panelW / 2;
+                const panelY = h * 0.15;
+                this.renderMenuPanel(panelX, panelY, panelW, panelH, '\uD83C\uDFC6 HOW TO PLAY');
+                ctx.save();
+                ctx.textAlign = 'left';
+                const controls = [
+                    { keys: 'SPACE / W / \u2191', action: 'Jump', desc: 'Leap across gaps and chasms' },
+                    { keys: 'S / \u2193', action: 'Slide', desc: 'Slide under low archways and obstacles' },
+                    { keys: 'A / \u2190', action: 'Wall-Run Left', desc: 'Run along left walls to cross gaps' },
+                    { keys: 'D / \u2192', action: 'Wall-Run Right', desc: 'Run along right walls to cross gaps' },
+                    { keys: 'E', action: 'Vine Swing', desc: 'Grab and swing on vines over chasms' },
+                    { keys: 'ESC / P', action: 'Pause', desc: 'Pause the game' },
+                ];
+                let itemY = panelY + 70;
+                ctx.font = "700 16px 'Segoe UI', sans-serif";
+                ctx.fillStyle = '#ffd700';
+                ctx.fillText('CONTROLS', panelX + 30, itemY);
+                itemY += 10;
+                ctx.font = "400 14px 'Segoe UI', sans-serif";
+                for (const ctrl of controls) {
+                    itemY += 28;
+                    ctx.fillStyle = 'rgba(255, 200, 80, 0.15)';
+                    const keyWidth = ctx.measureText(ctrl.keys).width + 16;
+                    ctx.fillRect(panelX + 30, itemY - 14, keyWidth, 22);
+                    ctx.strokeStyle = 'rgba(255, 200, 80, 0.3)';
+                    ctx.lineWidth = 1;
+                    ctx.strokeRect(panelX + 30, itemY - 14, keyWidth, 22);
+                    ctx.fillStyle = '#ffd070';
+                    ctx.font = "700 13px 'Segoe UI', monospace";
+                    ctx.fillText(ctrl.keys, panelX + 38, itemY);
+                    ctx.fillStyle = '#ddd';
+                    ctx.font = "700 14px 'Segoe UI', sans-serif";
+                    ctx.fillText(ctrl.action, panelX + 38 + keyWidth + 15, itemY);
+                    ctx.fillStyle = 'rgba(180, 170, 150, 0.6)';
+                    ctx.font = "400 13px 'Segoe UI', sans-serif";
+                    ctx.fillText(ctrl.desc, panelX + 38 + keyWidth + 15, itemY + 16);
+                }
+                itemY += 40;
+                ctx.font = "700 16px 'Segoe UI', sans-serif";
+                ctx.fillStyle = '#ffd700';
+                ctx.fillText('TIPS', panelX + 30, itemY);
+                const tips = [
+                    '\u2022 Chain parkour moves to build momentum \u2014 speed is survival!',
+                    '\u2022 Higher momentum = longer jumps and slower collapse',
+                    '\u2022 Pass through Rift Gates to enter new, harder zones',
+                    '\u2022 The world behind you is always collapsing \u2014 don\'t stop!',
+                ];
+                ctx.font = "400 13px 'Segoe UI', sans-serif";
+                ctx.fillStyle = 'rgba(200, 190, 170, 0.7)';
+                for (const tip of tips) {
+                    itemY += 22;
+                    ctx.fillText(tip, panelX + 30, itemY);
+                }
+                ctx.textAlign = 'center';
+                ctx.font = "400 14px 'Segoe UI', sans-serif";
+                ctx.fillStyle = 'rgba(150, 140, 120, 0.5)';
+                ctx.fillText('Press ENTER or ESC to go back', w / 2, panelY + panelH - 15);
+                ctx.restore();
+            }
+
+            renderCreditsScreen() {
+                const ctx = this.ctx;
+                const w = this.canvas.width;
+                const h = this.canvas.height;
+                const panelW = 450;
+                const panelH = 400;
+                const panelX = w / 2 - panelW / 2;
+                const panelY = h * 0.2;
+                this.renderMenuPanel(panelX, panelY, panelW, panelH, '\uD83D\uDC65 CREDITS');
+                ctx.save();
+                ctx.textAlign = 'center';
+                let credY = panelY + 80;
+                ctx.font = "900 36px 'Segoe UI', sans-serif";
+                const titleGrad = ctx.createLinearGradient(w / 2 - 100, credY, w / 2 + 100, credY);
+                titleGrad.addColorStop(0, '#ffd700');
+                titleGrad.addColorStop(0.5, '#fff');
+                titleGrad.addColorStop(1, '#ffd700');
+                ctx.fillStyle = titleGrad;
+                ctx.fillText('WILDRIFT', w / 2, credY);
+                credY += 15;
+                ctx.font = "italic 400 14px 'Segoe UI', sans-serif";
+                ctx.fillStyle = 'rgba(200, 190, 170, 0.5)';
+                ctx.fillText('"Where Ruins Never Stop Falling"', w / 2, credY);
+                credY += 25;
+                ctx.strokeStyle = 'rgba(255, 200, 80, 0.2)';
+                ctx.lineWidth = 1;
+                ctx.beginPath();
+                ctx.moveTo(panelX + 50, credY);
+                ctx.lineTo(panelX + panelW - 50, credY);
+                ctx.stroke();
+                credY += 35;
+                ctx.font = "700 18px 'Segoe UI', sans-serif";
+                ctx.fillStyle = '#ffd700';
+                ctx.fillText('Developed by', w / 2, credY);
+                credY += 35;
+                ctx.font = "900 28px 'Segoe UI', sans-serif";
+                ctx.fillStyle = '#ffffff';
+                ctx.shadowColor = 'rgba(255, 200, 50, 0.3)';
+                ctx.shadowBlur = 15;
+                ctx.fillText('Team Chat', w / 2, credY);
+                ctx.shadowBlur = 0;
+                credY += 40;
+                ctx.font = "400 14px 'Segoe UI', sans-serif";
+                ctx.fillStyle = 'rgba(200, 190, 170, 0.6)';
+                ctx.fillText('Software Engineering Perspectives', w / 2, credY);
+                credY += 20;
+                ctx.fillText('in Computer Game Development', w / 2, credY);
+                credY += 35;
+                ctx.font = "700 13px 'Segoe UI', sans-serif";
+                ctx.fillStyle = 'rgba(150, 200, 255, 0.6)';
+                ctx.fillText('Built with HTML5 Canvas \u00B7 JavaScript \u00B7 Web Audio API', w / 2, credY);
+                credY += 18;
+                ctx.fillText('No external libraries or assets', w / 2, credY);
+                credY += 30;
+                ctx.font = "italic 400 13px 'Segoe UI', sans-serif";
+                ctx.fillStyle = 'rgba(200, 190, 170, 0.4)';
+                ctx.fillText('Inspired by Cluster Rush, Temple Run & the joy of momentum', w / 2, credY);
+                ctx.textAlign = 'center';
+                ctx.font = "400 14px 'Segoe UI', sans-serif";
+                ctx.fillStyle = 'rgba(150, 140, 120, 0.5)';
+                ctx.fillText('Press ENTER or ESC to go back', w / 2, panelY + panelH - 15);
+                ctx.restore();
+            }
+
+            renderDebugHitboxes() {
+                const ctx = this.ctx;
+                ctx.strokeStyle = 'rgba(0, 255, 0, 0.8)';
+                ctx.lineWidth = 2;
+                ctx.strokeRect(this.player.x, this.player.y, this.player.width, this.player.height);
+                ctx.strokeStyle = 'rgba(255, 0, 0, 0.8)';
+                for (const seg of this.worldGen.segments) {
+                    for (const obs of seg.obstacles) {
+                        if (obs instanceof ArchwayObstacle) {
+                            ctx.strokeRect(seg.x + obs.relX, 0, obs.width, obs.clearanceY);
+                        } else if (obs instanceof SwingingPendulum) {
+                            const anchorX = seg.x + obs.relX;
+                            const endX = anchorX + obs.length * Math.sin(obs.currentAngle);
+                            const endY = obs.anchorY + obs.length * Math.cos(obs.currentAngle);
+                            ctx.beginPath();
+                            ctx.arc(endX, endY, obs.bladeRadius, 0, Math.PI * 2);
+                            ctx.stroke();
+                        } else if (obs instanceof RiftObstacle) {
+                            ctx.save();
+                            ctx.strokeStyle = 'rgba(0, 255, 255, 0.8)';
+                            ctx.strokeRect(seg.x + obs.relX + 30, 0, 40, window.innerHeight);
+                            ctx.restore();
+                        }
+                    }
+                    if (!(seg.gapWidth >= seg.width)) {
+                        ctx.save();
+                        ctx.strokeStyle = 'rgba(0, 100, 255, 0.4)';
+                        ctx.strokeRect(seg.x, seg.y, seg.width, 5);
+                        ctx.restore();
+                    }
+                }
+                if (this.worldGen.collapseActive) {
+                    ctx.save();
+                    ctx.strokeStyle = 'rgba(255, 0, 0, 1)';
+                    ctx.lineWidth = 3;
+                    ctx.beginPath();
+                    ctx.moveTo(this.worldGen.collapseX, 0);
+                    ctx.lineTo(this.worldGen.collapseX, this.canvas.height);
+                    ctx.stroke();
+                    ctx.restore();
+                }
+            }
+
+            renderHUD() {
+                const ctx = this.ctx;
+                const w = this.canvas.width;
+
+                ctx.save();
+
+                // Distance & Score
+                ctx.fillStyle = '#fff';
+                ctx.textAlign = 'right';
+                ctx.font = "700 32px 'Segoe UI', sans-serif";
+                ctx.fillText(`${Math.floor(this.score)}`, w - 30, 50);
+
+                ctx.font = "400 20px 'Segoe UI', sans-serif";
+                ctx.fillStyle = '#aaa';
+                ctx.fillText(`${Math.floor(this.distance)}m`, w - 30, 75);
+
+                // Chain & Multiplier
+                if (this.momentum.multiplier > 1 || this.momentum.chainCount > 0) {
+                    ctx.font = "700 24px 'Segoe UI', sans-serif";
+                    let chainColor = '#fff';
+                    if (this.momentum.multiplier >= 5) chainColor = '#ffd700';
+                    else if (this.momentum.multiplier >= 3) chainColor = '#ff6600';
+
+                    ctx.fillStyle = chainColor;
+
+                    let text = `Chain x${this.momentum.chainCount}`;
+                    if (this.momentum.multiplier > 1) {
+                        text = `${this.momentum.multiplier.toFixed(1)}x`;
+                        if (this.momentum.chainCount > 0) text += ` (Chain ${this.momentum.chainCount})`;
+                    }
+
+                    ctx.fillText(text, w - 30, 110);
+                }
+
+                // Momentum Bar
+                ctx.textAlign = 'left';
+                const barWidth = 200;
+                const barHeight = 15;
+                const barX = 30;
+                const barY = 30;
+
+                ctx.fillStyle = 'rgba(0,0,0,0.5)';
+                ctx.fillRect(barX, barY, barWidth, barHeight);
+
+                const fillWidth = barWidth * this.momentum.momentum;
+
+                // Color based on momentum
+                let mColor = '#ff3333'; // Low
+                if (this.momentum.momentum > 0.85) mColor = '#ffd700'; // Max
+                else if (this.momentum.momentum > 0.6) mColor = '#33cc33'; // High
+                else if (this.momentum.momentum > 0.3) mColor = '#ffcc00'; // Mid
+
+                ctx.fillStyle = mColor;
+                ctx.fillRect(barX, barY, fillWidth, barHeight);
+
+                ctx.strokeStyle = '#fff';
+                ctx.lineWidth = 2;
+                ctx.strokeRect(barX, barY, barWidth, barHeight);
+
+                ctx.font = "700 16px 'Segoe UI', sans-serif";
+                ctx.fillText(`${Math.floor(this.momentum.momentum * 100)}%`, barX + barWidth + 10, barY + 13);
+
+                // Admin mode indicator
+                if (this.isAdminRun) {
+                    ctx.textAlign = 'left';
+                    ctx.font = "700 14px 'Segoe UI', sans-serif";
+                    ctx.fillStyle = 'rgba(255, 100, 50, 0.8)';
+                    ctx.fillText('\u26A0 ADMIN MODE \u2014 Scores disabled', 30, 60);
+                    let cheatsY = 78;
+                    ctx.font = "400 12px 'Segoe UI', monospace";
+                    ctx.fillStyle = 'rgba(255, 200, 50, 0.6)';
+                    if (this.adminSettings.godMode) { ctx.fillText('GOD MODE ON', 30, cheatsY); cheatsY += 14; }
+                    if (this.adminSettings.infiniteMomentum) { ctx.fillText('\u221E MOMENTUM', 30, cheatsY); cheatsY += 14; }
+                    if (this.adminSettings.disableCollapse) { ctx.fillText('COLLAPSE OFF', 30, cheatsY); cheatsY += 14; }
+                    if (this.adminSettings.showHitboxes) { ctx.fillText('HITBOXES ON', 30, cheatsY); cheatsY += 14; }
+                    if (this.adminSettings.gameSpeedMultiplier !== 100) {
+                        ctx.fillText(`SPEED: ${this.adminSettings.gameSpeedMultiplier}%`, 30, cheatsY);
+                    }
+                }
+
+                // FPS counter
+                if (this.gameSettings.showFPS === 1) {
+                    ctx.textAlign = 'left';
+                    ctx.font = "700 14px 'Segoe UI', monospace";
+                    ctx.fillStyle = this.fps >= 55 ? '#50ff50' : this.fps >= 30 ? '#ffcc00' : '#ff3333';
+                    ctx.fillText(`FPS: ${this.fps}`, 30, this.canvas.height - 20);
+                }
+
+                ctx.restore();
+            }
+
+            renderDeathScreen() {
+                const ctx = this.ctx;
+                const w = this.canvas.width;
+                const h = this.canvas.height;
+
+                ctx.save();
+                ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+                ctx.fillRect(0, 0, w, h);
+
+                ctx.textAlign = 'center';
+                ctx.fillStyle = '#ff3333';
+                ctx.font = "900 60px 'Segoe UI', sans-serif";
+                ctx.fillText(this.currentDeathMsg || 'YOU FELL.', w / 2, h * 0.3);
+
+                // NEW RECORD flash
+                if (this.isNewRecord) {
+                    const rPulse = Math.sin(this.time * 6) * 0.5 + 0.5;
+                    ctx.font = "900 40px 'Segoe UI', sans-serif";
+                    ctx.fillStyle = `rgba(255, 215, 0, ${0.5 + rPulse * 0.5})`;
+                    ctx.shadowColor = '#ffd700';
+                    ctx.shadowBlur = 20 + rPulse * 10;
+                    ctx.fillText('\u2605 NEW RECORD! \u2605', w / 2, h * 0.38);
+                    ctx.shadowBlur = 0;
+                }
+
+                ctx.fillStyle = '#fff';
+                ctx.font = "400 24px 'Segoe UI', sans-serif";
+                ctx.fillText(`Score: ${Math.floor(this.score)} | Distance: ${Math.floor(this.distance)}m`, w / 2, h * 0.45);
+                ctx.fillText(`Best Score: ${Math.floor(this.bestScore)} | Best Distance: ${Math.floor(this.bestDistance)}m`, w / 2, h * 0.5);
+
+                ctx.fillStyle = '#aaa';
+                ctx.font = "400 18px 'Segoe UI', sans-serif";
+                ctx.fillText(`Longest Chain: x${this.momentum.chainCount}`, w / 2, h * 0.56);
+
+                const pulse = Math.sin(this.time * 4) * 0.5 + 0.5;
+                ctx.font = "700 32px 'Segoe UI', sans-serif";
+                ctx.fillStyle = `rgba(255, 215, 0, ${0.3 + pulse * 0.7})`;
+                ctx.fillText('\u25b8 PRESS ENTER TO RUN AGAIN \u25c2', w / 2, h * 0.7);
+
+                ctx.font = "400 20px 'Segoe UI', sans-serif";
+                ctx.fillStyle = '#aaa';
+                ctx.fillText('[M] Main Menu', w / 2, h * 0.8);
+
+                ctx.restore();
+            }
+
+            renderPauseScreen() {
+                const ctx = this.ctx;
+                const w = this.canvas.width;
+                const h = this.canvas.height;
+
+                ctx.save();
+                ctx.fillStyle = 'rgba(0, 0, 0, 0.6)';
+                ctx.fillRect(0, 0, w, h);
+
+                ctx.textAlign = 'center';
+                ctx.fillStyle = '#fff';
+                ctx.font = "900 60px 'Segoe UI', sans-serif";
+                ctx.fillText('PAUSED', w / 2, h * 0.35);
+
+                ctx.font = "400 24px 'Segoe UI', sans-serif";
+                ctx.fillStyle = '#ccc';
+                ctx.fillText('Press Escape or P to Resume', w / 2, h * 0.5);
+                ctx.fillText('Press Enter to Resume', w / 2, h * 0.56);
+
+                ctx.fillStyle = '#888';
+                ctx.font = "400 18px 'Segoe UI', sans-serif";
+                ctx.fillText(`Distance: ${Math.floor(this.distance)}m | Score: ${Math.floor(this.score)}`, w / 2, h * 0.7);
+
+                ctx.restore();
+            }
+
+            renderVignette() {
+                const ctx = this.ctx;
+                const w = this.canvas.width;
+                const h = this.canvas.height;
+                const m = this.momentum.momentum;
+
+                if (m < 0.3) {
+                    const intensity = 1 - m / 0.3;
+                    // Heartbeat pulse at very low momentum
+                    const heartbeat = m < 0.2 ? (Math.sin(this.time * Math.PI * 2) * 0.5 + 0.5) * 0.3 : 0;
+                    const gradient = ctx.createRadialGradient(w / 2, h / 2, w * 0.25, w / 2, h / 2, w * 0.7);
+                    gradient.addColorStop(0, 'rgba(0,0,0,0)');
+                    gradient.addColorStop(1, `rgba(139,0,0,${(intensity * 0.5 + heartbeat)})`);
+                    ctx.fillStyle = gradient;
+                    ctx.fillRect(0, 0, w, h);
+                } else if (m > 0.85) {
+                    const intensity = (m - 0.85) / 0.15;
+                    const gradient = ctx.createRadialGradient(w / 2, h / 2, w * 0.35, w / 2, h / 2, w * 0.7);
+                    gradient.addColorStop(0, 'rgba(0,0,0,0)');
+                    gradient.addColorStop(1, `rgba(255,200,50,${intensity * 0.2})`);
+                    ctx.fillStyle = gradient;
+                    ctx.fillRect(0, 0, w, h);
+                }
+            }
+
+            renderZoneNameFlash() {
+                if (this.zoneNameTimer <= 0 || !this.zoneNameFlash) return;
+                const ctx = this.ctx;
+                const w = this.canvas.width;
+                const h = this.canvas.height;
+                const alpha = Math.min(1, this.zoneNameTimer / 0.5); // Fade out in last 0.5s
+
+                ctx.save();
+                ctx.textAlign = 'center';
+                ctx.globalAlpha = alpha;
+                ctx.font = "900 56px 'Segoe UI', sans-serif";
+                ctx.fillStyle = '#fff';
+                ctx.shadowColor = '#000';
+                ctx.shadowBlur = 15;
+                ctx.fillText(this.zoneNameFlash, w / 2, h * 0.3);
+                ctx.restore();
+            }
+
+            renderTutorial() {
+                if (this.distance > 200 || this.tutorialTimer <= 0) return;
+                const ctx = this.ctx;
+                const w = this.canvas.width;
+                const h = this.canvas.height;
+
+                ctx.save();
+                ctx.textAlign = 'center';
+                ctx.font = "700 28px 'Segoe UI', sans-serif";
+                const alpha = Math.min(1, this.tutorialTimer);
+                ctx.fillStyle = `rgba(255, 255, 255, ${alpha * 0.8})`;
+                ctx.fillText(this.tutorialText, w / 2, h * 0.5);
+                ctx.restore();
+            }
+        }
+
+        // ── INITIALIZATION ──
+
+        // Start the game
+        const game = new Game();
+        game.start();
+    </script>
+</body>
+
+</html>
